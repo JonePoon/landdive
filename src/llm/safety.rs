@@ -46,6 +46,17 @@ pub fn is_acting_command(cmd: &Value) -> bool {
 /// for high-risk Windows shortcuts, destructive shell commands, or sensitive irreversible actions.
 /// Returns `Some((title, detail))` when human confirmation should be requested first.
 pub fn check_dangerous(cmd: &Value, hint: &str) -> Option<(String, String)> {
+    check_dangerous_with_options(cmd, hint, true)
+}
+
+/// Variant of [`check_dangerous`] that allows suppressing semantic keyword confirmation popups
+/// (e.g. "买/支付" false positives inside video games) while still hard-blocking dangerous OS
+/// hotkeys, destructive shell commands, and privileged system tools.
+pub fn check_dangerous_with_options(
+    cmd: &Value,
+    hint: &str,
+    check_semantic_keywords: bool,
+) -> Option<(String, String)> {
     if !is_acting_command(cmd) {
         return None;
     }
@@ -215,7 +226,7 @@ pub fn check_dangerous(cmd: &Value, hint: &str) -> Option<(String, String)> {
         _ => false,
     };
 
-    if is_trigger && !hint.trim().is_empty() {
+    if check_semantic_keywords && is_trigger && !hint.trim().is_empty() {
         let lower_hint = hint.to_ascii_lowercase();
         const SENSITIVE_KEYWORDS: &[(&str, &str)] = &[
             ("永久删除", "永久删除操作"),

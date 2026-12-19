@@ -5613,6 +5613,7 @@ impl BarApp {
                 LlmProviderKind::OpenAiCompatible,
                 LlmProviderKind::Anthropic,
                 LlmProviderKind::Gemini,
+                LlmProviderKind::GeminiLive,
                 LlmProviderKind::Skydive,
             ] {
                 let tint = if s.llm.provider == kind {
@@ -5938,6 +5939,34 @@ impl BarApp {
                 *save_immediate = true;
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            if toggle_chip(
+                ui,
+                p,
+                &mut s.llm.realtime_game_mode,
+                "游戏 / 实时低延迟模式（跳 UIA、双帧对比、连招、免买卡误弹窗）",
+                true,
+                false,
+            )
+            .on_hover_text("适合金铲铲等游戏或实时画布：跳过 UIA 树采集、自动叠加坐标网格、保留前帧对比、每轮允许 1-8 步连招、抑制游戏内买卡误弹窗")
+            .clicked()
+            {
+                *save_immediate = true;
+            }
+            if toggle_chip(
+                ui,
+                p,
+                &mut s.llm.coordinate_grid,
+                "像素坐标网格（0 模型提准）",
+                true,
+                false,
+            )
+            .on_hover_text("在画面上绘制轻量青白色 100px 坐标刻度线，不消耗额外模型/Token，显著提升点击与拖拽精度")
+            .clicked()
+            {
+                *save_immediate = true;
+            }
+        });
 
         // 8. Optional Dual-Model Grounder collapsible panel
         ui.collapsing(
@@ -6121,16 +6150,34 @@ impl BarApp {
         );
 
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("最大步数").size(12.0).color(p.muted));
-            let steps_resp = ui.add(
-                egui::Slider::new(&mut s.llm.max_steps, 1..=100)
-                    .clamping(egui::SliderClamping::Edits)
-                    .suffix(" 步"),
-            );
-            if steps_resp.drag_stopped() || (steps_resp.changed() && !steps_resp.dragged()) {
+            let mut unlimited_steps = s.llm.max_steps == 0;
+            if toggle_chip(
+                ui,
+                p,
+                &mut unlimited_steps,
+                "不限步数（由模型决定何时完成，双按 Esc 随时停）",
+                true,
+                false,
+            )
+            .on_hover_text("开启后不限制最大步数，直到模型判定任务/对局结束（done=true 或 finish_task）")
+            .clicked()
+            {
+                s.llm.max_steps = if unlimited_steps { 0 } else { 50 };
                 *save_immediate = true;
-            } else if steps_resp.changed() {
-                *mark_debounced = true;
+            }
+            if !unlimited_steps {
+                ui.add_space(6.0);
+                ui.label(RichText::new("步数上限").size(12.0).color(p.muted));
+                let steps_resp = ui.add(
+                    egui::Slider::new(&mut s.llm.max_steps, 1..=500)
+                        .clamping(egui::SliderClamping::Edits)
+                        .suffix(" 步"),
+                );
+                if steps_resp.drag_stopped() || (steps_resp.changed() && !steps_resp.dragged()) {
+                    *save_immediate = true;
+                } else if steps_resp.changed() {
+                    *mark_debounced = true;
+                }
             }
 
             ui.add_space(10.0);
@@ -6144,6 +6191,38 @@ impl BarApp {
             if width_resp.drag_stopped() || (width_resp.changed() && !width_resp.dragged()) {
                 *save_immediate = true;
             } else if width_resp.changed() {
+                *mark_debounced = true;
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("屏幕流帧率").size(12.0).color(p.muted));
+            let fps_resp = ui
+                .add(
+                    egui::Slider::new(&mut s.llm.stream_fps, 0.2..=5.0)
+                        .step_by(0.2)
+                        .clamping(egui::SliderClamping::Edits)
+                        .suffix(" FPS"),
+                )
+                .on_hover_text("Gemini Live 屏幕共享推流频率（建议 1.0~2.0 FPS）");
+            if fps_resp.drag_stopped() || (fps_resp.changed() && !fps_resp.dragged()) {
+                *save_immediate = true;
+            } else if fps_resp.changed() {
+                *mark_debounced = true;
+            }
+
+            ui.add_space(10.0);
+            ui.label(RichText::new("静止跳过阈值").size(12.0).color(p.muted));
+            let diff_resp = ui
+                .add(
+                    egui::Slider::new(&mut s.llm.frame_diff_threshold, 0.0..=0.20)
+                        .step_by(0.005)
+                        .clamping(egui::SliderClamping::Edits),
+                )
+                .on_hover_text("零模型本地画面变化检测：画面变化小于该值时跳过冗余推送/等待（0 = 关闭，推荐 0.015）");
+            if diff_resp.drag_stopped() || (diff_resp.changed() && !diff_resp.dragged()) {
+                *save_immediate = true;
+            } else if diff_resp.changed() {
                 *mark_debounced = true;
             }
         });

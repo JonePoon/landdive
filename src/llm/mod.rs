@@ -3,8 +3,10 @@ pub mod agent;
 pub mod client;
 pub mod config;
 pub mod instant;
+pub mod live;
 pub mod prompt;
 pub mod safety;
+pub mod stream;
 pub mod stt;
 
 pub use config::{

@@ -164,6 +164,9 @@ impl LlmClient {
                 gemini_endpoint(&self.config.base_url, &self.config.model),
                 build_gemini_request(&self.config, system, messages, max_tokens),
             ),
+            LlmProviderKind::GeminiLive => {
+                bail!("Gemini Live provider uses WebSocket streaming instead of HTTP chat_vision")
+            }
             LlmProviderKind::Skydive => bail!("Skydive provider is not supported by LlmClient"),
         };
 
@@ -180,6 +183,9 @@ impl LlmClient {
             LlmProviderKind::OpenAiCompatible => parse_openai_response(&parsed),
             LlmProviderKind::Anthropic => parse_anthropic_response(&parsed),
             LlmProviderKind::Gemini => parse_gemini_response(&parsed),
+            LlmProviderKind::GeminiLive => {
+                bail!("Gemini Live provider uses WebSocket streaming instead of HTTP chat_vision")
+            }
             LlmProviderKind::Skydive => bail!("Skydive provider is not supported by LlmClient"),
         };
 
@@ -234,6 +240,9 @@ impl LlmClient {
     /// connectivity, auth, AND image support. If vision fails while text succeeds, reports a clear
     /// message warning that the selected model cannot read screenshots.
     pub async fn test_connection(&self) -> Result<String> {
+        if self.config.is_live_stream() {
+            return crate::llm::live::test_live_connection(&self.config).await;
+        }
         use base64::{Engine as _, prelude::BASE64_STANDARD};
 
         let start = Instant::now();
@@ -300,6 +309,9 @@ impl LlmClient {
                 if let Some(key) = &self.api_key {
                     req = req.header("x-goog-api-key", key);
                 }
+            }
+            LlmProviderKind::GeminiLive => {
+                bail!("Gemini Live provider uses WebSocket streaming instead of HTTP post_json")
             }
             LlmProviderKind::Skydive => bail!("Skydive provider is not supported by LlmClient"),
         }
@@ -393,11 +405,16 @@ pub(crate) fn build_openai_request(
                     "text": msg.text,
                 }));
             }
+            let detail = if config.realtime_game_mode && config.max_image_width <= 1024 {
+                "auto"
+            } else {
+                "high"
+            };
             parts.push(json!({
                 "type": "image_url",
                 "image_url": {
                     "url": format!("data:image/jpeg;base64,{b64}"),
-                    "detail": "high",
+                    "detail": detail,
                 }
             }));
             out_messages.push(json!({

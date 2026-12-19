@@ -16,17 +16,19 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     backend::{Backend, Capture, win_hooks::GlobalEscStop, win_uia},
-    frame::FrameEncoding,
+    frame::{FrameEncoding, VideoFrame},
     ink::Tone,
     llm::{
-        client::{LlmClient, LlmMessage, prepare_jpeg_for_llm},
+        client::{LlmClient, LlmMessage},
         config::{AgentMode, LlmConfig, redact_secret},
         instant,
+        live::{LiveHost, run_live_goal},
         prompt::{
             AgentAction, AgentTurn, build_system_prompt, make_ink_text, parse_agent_turn,
             resolve_uia_element_action, translate_action,
         },
-        safety::{build_dry_run_preview, check_dangerous, is_acting_command},
+        safety::{build_dry_run_preview, check_dangerous_with_options, is_acting_command},
+        stream::{FrameDiffDetector, LiveFrameBuffer, prepare_video_frame_for_llm},
     },
     options::{Mode, Options},
     protocol::{Screen, Trace},
@@ -387,16 +389,27 @@ impl AgentDriver {
         } = peer;
 
         let dynamic_context = Arc::new(Mutex::new(String::new()));
+        let frame_buffer = Arc::new(LiveFrameBuffer::new());
         let (goal_tx, mut goal_rx) = mpsc::unbounded_channel::<String>();
         let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<Value>();
         let (frame_ready_tx, mut frame_ready_rx) = watch::channel(false);
 
         // Dedicated non-blocking pump for `peer.outgoing`.
-        // CRITICAL: Every `Packet::Frame(_, delivery)` must call `delivery.transmit(...)`
-        // promptly so `Session::frames()` never stalls and `Freshness::authorize` stays fresh.
+        // CRITICAL: Every `Packet::Frame(frame, delivery)` is stored into `LiveFrameBuffer` (zero-copy
+        // screen-share source) and must call `delivery.transmit(...)` promptly so `Session::frames()`
+        // never stalls and `Freshness::authorize` stays fresh.
         let pump_ctx = dynamic_context.clone();
+        let pump_frames = frame_buffer.clone();
         let pump_handle = tokio::spawn(async move {
-            pump_outgoing(outgoing, frame_ready_tx, goal_tx, ack_tx, pump_ctx).await
+            pump_outgoing(
+                outgoing,
+                pump_frames,
+                frame_ready_tx,
+                goal_tx,
+                ack_tx,
+                pump_ctx,
+            )
+            .await
         });
 
         // Establish virtual session immediately so `Session::startup()` succeeds.
@@ -472,6 +485,7 @@ impl AgentDriver {
                     &incoming,
                     &mut ack_rx,
                     &dynamic_context,
+                    &frame_buffer,
                 );
                 let esc_fut = async {
                     if let Some((_, rx)) = &mut esc_guard {
@@ -630,9 +644,11 @@ impl AgentDriver {
         incoming: &Incoming,
         ack_rx: &mut mpsc::UnboundedReceiver<Value>,
         dynamic_context: &Arc<Mutex<String>>,
+        frame_buffer: &Arc<LiveFrameBuffer>,
     ) -> Result<()> {
         // Level 1: Zero-model instant local command routing (~1ms, 0 tokens).
         if self.llm_cfg.instant_commands
+            && !self.llm_cfg.realtime_game_mode
             && let Some(matched) = instant::try_match(goal)
         {
             self.emit_log(format!(
@@ -674,35 +690,174 @@ impl AgentDriver {
             return Ok(());
         }
 
+        // Route Gemini Live real-time screen-share WebSocket provider to the bidirectional live engine.
+        if self.llm_cfg.is_live_stream() {
+            let effective_context = {
+                let extra = dynamic_context
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                if extra.is_empty() {
+                    self.base_context.clone()
+                } else if self.base_context.is_empty() {
+                    extra
+                } else {
+                    format!("{}\n\n{extra}", self.base_context)
+                }
+            };
+            struct DriverLiveHost<'a> {
+                driver: &'a AgentDriver,
+                goal_id: u64,
+                incoming: &'a Incoming,
+                ack_rx: &'a mut mpsc::UnboundedReceiver<Value>,
+            }
+            impl LiveHost for DriverLiveHost<'_> {
+                fn log(&mut self, msg: String) {
+                    self.driver.emit_log(msg);
+                }
+                fn status<'a>(
+                    &'a mut self,
+                    msg: String,
+                ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+                    Box::pin(async move {
+                        AgentDriver::send_status(self.incoming, &msg).await;
+                    })
+                }
+                fn exec_batch<'a>(
+                    &'a mut self,
+                    step: u32,
+                    commands: Vec<Value>,
+                    hint: String,
+                ) -> std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Result<(Vec<String>, bool)>> + Send + 'a>,
+                > {
+                    Box::pin(async move {
+                        let prepared = apply_command_policy(
+                            commands,
+                            &hint,
+                            self.driver.screen,
+                            &self.driver.llm_cfg,
+                            step as usize,
+                        );
+                        for note in &prepared.notes {
+                            self.driver.emit_log(note.clone());
+                        }
+                        self.driver
+                            .dispatch_commands(
+                                self.goal_id,
+                                step,
+                                prepared.commands,
+                                self.incoming,
+                                self.ack_rx,
+                            )
+                            .await
+                    })
+                }
+            }
+            let mut host = DriverLiveHost {
+                driver: self,
+                goal_id,
+                incoming,
+                ack_rx,
+            };
+            return run_live_goal(
+                goal,
+                self.screen,
+                &self.llm_cfg,
+                &effective_context,
+                frame_buffer,
+                Some(&self.capture),
+                &mut host,
+            )
+            .await;
+        }
+
         let mut history: Vec<LlmMessage> = Vec::new();
         let mut last_feedback = String::new();
-        let max_steps = self.llm_cfg.max_steps.max(1);
-        let mode_label = self.llm_cfg.agent_mode.short_label();
+        // 0 means unlimited: keep looping until the model sets `done: true` (or user double-Esc).
+        let max_steps = self.llm_cfg.max_steps;
+        let mode_label = if self.llm_cfg.realtime_game_mode {
+            "Game"
+        } else {
+            self.llm_cfg.agent_mode.short_label()
+        };
         let model_name = self.llm_cfg.model.trim();
+        let draw_grid = self.llm_cfg.effective_coordinate_grid();
+        let use_uia = self.mode == Mode::Windows && self.llm_cfg.effective_uia_enabled();
+        let mut diff_detector = FrameDiffDetector::new();
+        let mut last_frame_seq: u64 = 0;
+        let mut prev_turn_was_passive = false;
+        let mut step: u32 = 0;
 
-        for step in 1..=max_steps {
+        loop {
+            step = step.saturating_add(1);
+            if max_steps > 0 && step > max_steps {
+                let msg = format!("已达最大步数限制 ({max_steps} 步)");
+                self.emit_log(msg.clone());
+                Self::send_status(incoming, &msg).await;
+                return Ok(());
+            }
+
+            let step_tag = if max_steps == 0 {
+                format!("[第 {step} 步]")
+            } else {
+                format!("[{step}/{max_steps}]")
+            };
+
             Self::send_status(
                 incoming,
-                &format!("[{step}/{max_steps}] {mode_label} · 截屏与 UIA 感知中…"),
+                &format!(
+                    "{step_tag} {mode_label} · {}…",
+                    if use_uia { "实时画面与 UIA 感知中" } else { "获取实时屏幕流" }
+                ),
             )
             .await;
 
-            // 1. Capture live JPEG screenshot and scale for LLM.
-            let raw_jpeg = self
-                .capture
-                .jpeg()
-                .await
-                .context("Failed to capture screen JPEG")?;
-            let prepared = prepare_jpeg_for_llm(
-                &raw_jpeg,
-                self.screen.width,
-                self.screen.height,
-                self.llm_cfg.max_image_width,
-            )?;
+            // 1. Grab latest live screen frame from the shared `LiveFrameBuffer` (zero-decode when raw)
+            //    with optional zero-model change gating during passive wait phases.
+            let stream_frame = {
+                let gate_threshold = if self.llm_cfg.realtime_game_mode && prev_turn_was_passive {
+                    self.llm_cfg.frame_diff_threshold
+                } else {
+                    0.0
+                };
+                let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+                loop {
+                    let live_raw = if let Some((seq, frame)) = frame_buffer.latest() {
+                        last_frame_seq = seq;
+                        frame
+                    } else {
+                        let raw_jpeg = self
+                            .capture
+                            .jpeg()
+                            .await
+                            .context("Failed to capture screen JPEG")?;
+                        VideoFrame::jpeg(raw_jpeg)
+                    };
+                    let prepared = prepare_video_frame_for_llm(
+                        &live_raw,
+                        self.screen.width,
+                        self.screen.height,
+                        self.llm_cfg.max_image_width,
+                        draw_grid,
+                    )?;
+                    if gate_threshold <= 0.0
+                        || tokio::time::Instant::now() >= wait_deadline
+                        || diff_detector.peek_diff(&prepared.signature) >= gate_threshold
+                    {
+                        diff_detector.commit(prepared.signature.clone());
+                        break prepared;
+                    }
+                    let _ = frame_buffer
+                        .wait_next(last_frame_seq, Duration::from_millis(180))
+                        .await;
+                }
+            };
+            let prepared = stream_frame.prepared;
             let b64 = BASE64.encode(&prepared.jpeg);
 
-            // 2. Capture raw physical-coordinate Windows UIA snapshot and scale a copy for prompt.
-            let raw_uia_opt = if self.mode == Mode::Windows && self.llm_cfg.uia_enabled {
+            // 2. Capture raw physical-coordinate Windows UIA snapshot (automatically skipped in game mode).
+            let raw_uia_opt = if use_uia {
                 win_uia::snapshot_foreground(
                     self.screen.width,
                     self.screen.height,
@@ -723,6 +878,11 @@ impl AgentDriver {
                 .filter(|s| !s.trim().is_empty());
 
             // 3. Build user prompt for this visual turn.
+            let step_desc = if max_steps == 0 {
+                format!("Step {step} (unlimited; set done=true only when complete).")
+            } else {
+                format!("Step {step}/{max_steps}.")
+            };
             let mut user_text = if step == 1 {
                 format!(
                     "User goal: {goal}\n\
@@ -736,7 +896,7 @@ impl AgentDriver {
             } else {
                 format!(
                     "User goal: {goal}\n\
-                     Step {step}/{max_steps}. Current screenshot resolution: {}x{}.\n\
+                     {step_desc} Current screenshot resolution: {}x{}.\n\
                      Previous step feedback:\n{last_feedback}\n\
                      Verify the updated screen and emit the next JSON turn (or set done=true if complete).",
                     prepared.sent_width, prepared.sent_height
@@ -747,9 +907,18 @@ impl AgentDriver {
                 user_text.push_str(&uia);
             }
 
-            // Strip older images from history to bound request payload and token cost.
-            for prev in &mut history {
-                prev.image_jpeg_b64 = None;
+            // Retain the previous frame in real-time game mode (2-frame visual trail: before + after)
+            // so the model can perceive movement/outcomes; keep 1 frame in standard desktop mode.
+            let keep_prev_images = usize::from(self.llm_cfg.realtime_game_mode);
+            let mut kept = 0usize;
+            for prev in history.iter_mut().rev() {
+                if prev.image_jpeg_b64.is_some() {
+                    if kept < keep_prev_images {
+                        kept += 1;
+                    } else {
+                        prev.image_jpeg_b64 = None;
+                    }
+                }
             }
             history.push(LlmMessage {
                 role: "user".to_owned(),
@@ -783,7 +952,7 @@ impl AgentDriver {
             // 4. Query primary vision LLM provider (Planner).
             Self::send_status(
                 incoming,
-                &format!("[{step}/{max_steps}] {mode_label} · 模型推理中 ({model_name})…"),
+                &format!("{step_tag} {mode_label} · 模型推理中 ({model_name})…"),
             )
             .await;
             let raw_reply = self
@@ -851,7 +1020,7 @@ impl AgentDriver {
                         } else if let Some(grounder) = &self.grounder_client {
                             Self::send_status(
                                 incoming,
-                                &format!("[{step}/{max_steps}] 定位器正在查找「{target}」…"),
+                                &format!("{step_tag} 定位器正在查找「{target}」…"),
                             )
                             .await;
                             match grounder
@@ -955,11 +1124,13 @@ impl AgentDriver {
                 }
             }
 
+            prev_turn_was_passive = !commands.iter().any(is_acting_command);
+
             // 7. Dispatch batch to Session and wait for `computer.command.results`.
             if !commands.is_empty() {
                 Self::send_status(
                     incoming,
-                    &format!("[{step}/{max_steps}] 正在执行 {} 个动作…", commands.len()),
+                    &format!("{step_tag} 正在执行 {} 个动作…", commands.len()),
                 )
                 .await;
             }
@@ -983,15 +1154,11 @@ impl AgentDriver {
                 return Ok(());
             }
 
-            if step < max_steps && self.llm_cfg.step_delay_ms > 0 {
-                sleep(Duration::from_millis(self.llm_cfg.step_delay_ms)).await;
+            let delay_ms = self.llm_cfg.effective_step_delay_ms();
+            if (max_steps == 0 || step < max_steps) && delay_ms > 0 {
+                sleep(Duration::from_millis(delay_ms)).await;
             }
         }
-
-        let msg = format!("已达最大步数限制 ({max_steps} 步)");
-        self.emit_log(msg.clone());
-        Self::send_status(incoming, &msg).await;
-        Ok(())
     }
 }
 
@@ -1004,6 +1171,7 @@ enum GoalOutcome {
 
 async fn pump_outgoing(
     mut outgoing: mpsc::Receiver<Packet>,
+    frame_buffer: Arc<LiveFrameBuffer>,
     frame_ready_tx: watch::Sender<bool>,
     goal_tx: mpsc::UnboundedSender<String>,
     ack_tx: mpsc::UnboundedSender<Value>,
@@ -1011,7 +1179,8 @@ async fn pump_outgoing(
 ) -> Result<()> {
     while let Some(packet) = outgoing.recv().await {
         match packet {
-            Packet::Frame(_frame, delivery) => {
+            Packet::Frame(frame, delivery) => {
+                frame_buffer.push(frame);
                 delivery
                     .transmit(async { Ok::<_, anyhow::Error>(()) })
                     .await?;
@@ -1152,7 +1321,11 @@ pub(crate) fn apply_command_policy(
                 }
                 if acting
                     && llm_cfg.confirm_dangerous
-                    && let Some((title, detail)) = check_dangerous(&cmd, hint)
+                    && let Some((title, detail)) = check_dangerous_with_options(
+                        &cmd,
+                        hint,
+                        !llm_cfg.realtime_game_mode,
+                    )
                 {
                     batch
                         .notes

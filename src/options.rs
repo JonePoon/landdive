@@ -463,12 +463,24 @@ pub struct Options {
     /// Override optional dual-model vision grounder API key (enables grounder).
     #[arg(long, help_heading = "LLM & Agent", value_name = "KEY")]
     grounder_api_key: Option<String>,
-    /// Maximum visual agent loop steps per task (1..=200).
+    /// Maximum visual agent loop steps per task (0 = unlimited / model decides, or 1..=2000).
     #[arg(long, help_heading = "LLM & Agent", value_name = "N")]
     max_steps: Option<u32>,
     /// Disable confirmation prompts before dangerous actions.
     #[arg(long, help_heading = "LLM & Agent")]
     no_confirm_dangerous: bool,
+    /// Enable low-latency real-time game mode (skip UIA, 2-frame visual trail, pixel grid, combo actions).
+    #[arg(long, help_heading = "LLM & Agent")]
+    game_mode: bool,
+    /// Overlay lightweight cyan pixel coordinate grid on screenshots sent to the model.
+    #[arg(long, help_heading = "LLM & Agent")]
+    coordinate_grid: bool,
+    /// Live screen-share frame push rate in FPS (0.2..=5.0) for Gemini Live streaming.
+    #[arg(long, help_heading = "LLM & Agent", value_name = "FPS")]
+    stream_fps: Option<f32>,
+    /// Zero-model local frame-diff threshold (0.0..=0.5; 0 disables static-frame skipping).
+    #[arg(long, help_heading = "LLM & Agent", value_name = "RATIO")]
+    frame_diff: Option<f32>,
     /// Speech-to-Text execution backend: windows-native (free offline) or openai-compatible.
     #[arg(long, value_enum, help_heading = "Speech-to-Text", value_name = "BACKEND")]
     stt_backend: Option<SttBackendKind>,
@@ -857,6 +869,18 @@ impl Options {
         if self.no_confirm_dangerous {
             cfg.confirm_dangerous = false;
         }
+        if self.game_mode {
+            cfg.realtime_game_mode = true;
+        }
+        if self.coordinate_grid {
+            cfg.coordinate_grid = true;
+        }
+        if let Some(fps) = self.stream_fps {
+            cfg.stream_fps = fps;
+        }
+        if let Some(diff) = self.frame_diff {
+            cfg.frame_diff_threshold = diff;
+        }
         cfg
     }
 
@@ -981,6 +1005,10 @@ impl Options {
             (self.grounder_api_key.is_some(), "--grounder-api-key"),
             (self.max_steps.is_some(), "--max-steps"),
             (self.no_confirm_dangerous, "--no-confirm-dangerous"),
+            (self.game_mode, "--game-mode"),
+            (self.coordinate_grid, "--coordinate-grid"),
+            (self.stream_fps.is_some(), "--stream-fps"),
+            (self.frame_diff.is_some(), "--frame-diff"),
             (self.stt_backend.is_some(), "--stt-backend"),
             (self.stt_preset.is_some(), "--stt-preset"),
             (self.stt_base_url.is_some(), "--stt-base-url"),
@@ -2298,8 +2326,31 @@ language = "zh"
                 .validate()
                 .is_err()
         );
+        // 0 means unlimited steps (model decides); out-of-range max-steps (>2000) is rejected.
+        let unlimited = Options::parse_from([
+            "landdive",
+            "--provider",
+            "gemini-live",
+            "--max-steps",
+            "0",
+            "--game-mode",
+            "--coordinate-grid",
+            "--stream-fps",
+            "1.5",
+            "--frame-diff",
+            "0.02",
+        ]);
+        unlimited.validate()?;
+        let u_cfg = unlimited.llm_config();
+        assert!(u_cfg.is_live_stream());
+        assert_eq!(u_cfg.max_steps, 0);
+        assert!(u_cfg.realtime_game_mode);
+        assert!(u_cfg.coordinate_grid);
+        assert!((u_cfg.stream_fps - 1.5).abs() < 1e-6);
+        assert!((u_cfg.frame_diff_threshold - 0.02).abs() < 1e-6);
+
         assert!(
-            Options::parse_from(["freefall", "--max-steps", "0"])
+            Options::parse_from(["freefall", "--max-steps", "2001"])
                 .validate()
                 .is_err()
         );

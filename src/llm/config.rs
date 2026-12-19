@@ -15,6 +15,9 @@ pub enum LlmProviderKind {
     OpenAiCompatible,
     Anthropic,
     Gemini,
+    #[serde(rename = "gemini-live", alias = "gemini_live", alias = "live")]
+    #[value(name = "gemini-live", alias = "live")]
+    GeminiLive,
     Skydive,
 }
 
@@ -24,6 +27,7 @@ impl LlmProviderKind {
             Self::OpenAiCompatible => "OpenAI 兼容",
             Self::Anthropic => "Anthropic Claude",
             Self::Gemini => "Google Gemini",
+            Self::GeminiLive => "Gemini Live 屏幕流",
             Self::Skydive => "OpenAI Skydive",
         }
     }
@@ -52,6 +56,9 @@ impl LlmProviderKind {
             | "custom" => Some(Self::OpenAiCompatible),
             "anthropic" | "claude" => Some(Self::Anthropic),
             "gemini" | "google" | "google-gemini" | "google_gemini" => Some(Self::Gemini),
+            "gemini-live" | "gemini_live" | "live" | "gemini-stream" | "screen-stream" => {
+                Some(Self::GeminiLive)
+            }
             "skydive" | "webrtc" | "chatgpt" => Some(Self::Skydive),
             _ => None,
         }
@@ -315,6 +322,15 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         requires_key: true,
     },
     ProviderPreset {
+        id: "gemini-live",
+        label: "Gemini Live 实时流 (免费层)",
+        kind: LlmProviderKind::GeminiLive,
+        base_url: "https://generativelanguage.googleapis.com",
+        default_model: "gemini-live-2.5-flash-preview",
+        api_key_env: "GEMINI_API_KEY",
+        requires_key: true,
+    },
+    ProviderPreset {
         id: "ollama",
         label: "Ollama (本地)",
         kind: LlmProviderKind::OpenAiCompatible,
@@ -367,6 +383,7 @@ pub fn find_preset(id: &str) -> Option<&'static ProviderPreset> {
     let alias = match trimmed.to_ascii_lowercase().as_str() {
         "claude" => "anthropic",
         "google" | "google-gemini" => "gemini",
+        "live" | "gemini_live" | "gemini-stream" | "screen-stream" => "gemini-live",
         "dashscope" | "tongyi" => "qwen",
         "zhipu" | "bigmodel" => "glm",
         "lm-studio" | "lm_studio" => "lmstudio",
@@ -376,12 +393,14 @@ pub fn find_preset(id: &str) -> Option<&'static ProviderPreset> {
     PROVIDER_PRESETS.iter().find(|p| p.id == alias)
 }
 
-/// Check whether an HTTP(S) URL targets the local loopback interface.
+/// Check whether an HTTP(S)/WS(S) URL targets the local loopback interface.
 pub(crate) fn is_loopback_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     let without_scheme = trimmed
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .or_else(|| trimmed.strip_prefix("wss://"))
         .unwrap_or(trimmed);
     let authority = without_scheme
         .split(['/', '?', '#'])
@@ -404,17 +423,30 @@ pub(crate) fn is_loopback_url(raw: &str) -> bool {
 }
 
 fn validate_http_url(url: &str, field: &str) -> Result<()> {
+    validate_endpoint_url(url, field, false)
+}
+
+fn validate_endpoint_url(url: &str, field: &str, allow_ws: bool) -> Result<()> {
     let trimmed = url.trim();
+    let valid_scheme = trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || (allow_ws && (trimmed.starts_with("ws://") || trimmed.starts_with("wss://")));
     ensure!(
         !trimmed.is_empty()
             && trimmed.len() <= 1024
             && !trimmed.chars().any(char::is_control)
-            && (trimmed.starts_with("http://") || trimmed.starts_with("https://")),
-        "{field} must be a valid http:// or https:// URL"
+            && valid_scheme,
+        if allow_ws {
+            "{field} must be a valid http(s):// or ws(s):// URL"
+        } else {
+            "{field} must be a valid http:// or https:// URL"
+        }
     );
     let rest = trimmed
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .or_else(|| trimmed.strip_prefix("wss://"))
         .unwrap_or_default();
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
     ensure!(!host.is_empty(), "{field} is missing a host");
@@ -464,7 +496,10 @@ impl GrounderConfig {
     /// Populate grounder provider, base URL, default model, and API key env from a non-Skydive preset.
     pub fn apply_preset(&mut self, preset_id: &str) {
         if let Some(preset) = find_preset(preset_id)
-            && preset.kind != LlmProviderKind::Skydive
+            && !matches!(
+                preset.kind,
+                LlmProviderKind::Skydive | LlmProviderKind::GeminiLive
+            )
         {
             self.preset = preset.id.to_owned();
             self.provider = preset.kind;
@@ -514,7 +549,10 @@ impl GrounderConfig {
         F: FnOnce(&str) -> Option<String>,
     {
         self.enabled
-            && self.provider != LlmProviderKind::Skydive
+            && !matches!(
+                self.provider,
+                LlmProviderKind::Skydive | LlmProviderKind::GeminiLive
+            )
             && !self.base_url.trim().is_empty()
             && !self.model.trim().is_empty()
             && (!self.requires_api_key() || self.resolve_api_key_with(lookup).is_some())
@@ -539,6 +577,10 @@ impl GrounderConfig {
             confirm_dangerous: false,
             system_prompt: String::new(),
             grounder: None,
+            realtime_game_mode: false,
+            coordinate_grid: false,
+            stream_fps: 1.0,
+            frame_diff_threshold: 0.0,
         }
     }
 
@@ -550,8 +592,11 @@ impl GrounderConfig {
         validate_env_name(&self.api_key_env, "Grounder api_key_env")?;
         if self.enabled {
             ensure!(
-                self.provider != LlmProviderKind::Skydive,
-                "Grounder provider cannot be skydive"
+                !matches!(
+                    self.provider,
+                    LlmProviderKind::Skydive | LlmProviderKind::GeminiLive
+                ),
+                "Grounder provider cannot be skydive or gemini-live"
             );
             validate_http_url(&self.base_url, "Grounder base_url")?;
             let model = self.model.trim();
@@ -585,6 +630,16 @@ pub struct LlmConfig {
     pub system_prompt: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grounder: Option<GrounderConfig>,
+    /// Low-latency real-time / game mode: skips UIA tree walk, keeps a 2-frame visual trail,
+    /// allows multi-action combos per turn, overlays pixel grid, and suppresses in-game keyword
+    /// false-positive confirmation popups.
+    pub realtime_game_mode: bool,
+    /// Overlay lightweight pixel coordinate grid & ruler labels on sent screenshots (0 extra tokens).
+    pub coordinate_grid: bool,
+    /// Screen-share frame push cadence in FPS for live streaming providers (0.2..=5.0).
+    pub stream_fps: f32,
+    /// Zero-model local frame-difference threshold (0.0..=0.5; 0.0 disables change gating).
+    pub frame_diff_threshold: f32,
 }
 
 impl Default for LlmConfig {
@@ -599,13 +654,18 @@ impl Default for LlmConfig {
             agent_mode: AgentMode::Drive,
             uia_enabled: true,
             instant_commands: true,
-            max_steps: 20,
-            step_delay_ms: 450,
+            // 0 = unlimited steps; let the model decide when the goal is complete (double-Esc stops).
+            max_steps: 0,
+            step_delay_ms: 250,
             temperature: 0.1,
             max_image_width: 1280,
             confirm_dangerous: true,
             system_prompt: String::new(),
             grounder: None,
+            realtime_game_mode: false,
+            coordinate_grid: false,
+            stream_fps: 1.0,
+            frame_diff_threshold: 0.015,
         }
     }
 }
@@ -613,6 +673,30 @@ impl Default for LlmConfig {
 impl LlmConfig {
     pub fn is_skydive(&self) -> bool {
         self.provider == LlmProviderKind::Skydive
+    }
+
+    /// True when the active provider streams live screen frames over a persistent WebSocket.
+    pub fn is_live_stream(&self) -> bool {
+        self.provider == LlmProviderKind::GeminiLive
+    }
+
+    /// Effective UIA capture toggle (automatically bypassed in real-time game mode to cut latency).
+    pub fn effective_uia_enabled(&self) -> bool {
+        self.uia_enabled && !self.realtime_game_mode
+    }
+
+    /// Effective pixel coordinate grid toggle (enabled explicitly or via real-time game mode).
+    pub fn effective_coordinate_grid(&self) -> bool {
+        self.coordinate_grid || self.realtime_game_mode
+    }
+
+    /// Effective inter-step pause in milliseconds (clamped low in real-time game mode).
+    pub fn effective_step_delay_ms(&self) -> u64 {
+        if self.realtime_game_mode {
+            self.step_delay_ms.min(80)
+        } else {
+            self.step_delay_ms
+        }
     }
 
     /// Whether this configuration requires a non-empty API key before connecting.
@@ -739,6 +823,7 @@ impl LlmConfig {
                 LlmProviderKind::OpenAiCompatible => "openai",
                 LlmProviderKind::Anthropic => "anthropic",
                 LlmProviderKind::Gemini => "gemini",
+                LlmProviderKind::GeminiLive => "gemini-live",
                 LlmProviderKind::Skydive => "skydive",
             };
             if let Some(preset) = find_preset(default_preset) {
@@ -764,8 +849,8 @@ impl LlmConfig {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            (1..=200).contains(&self.max_steps),
-            "LLM max_steps must be between 1 and 200"
+            self.max_steps <= 2000,
+            "LLM max_steps must be 0 (unlimited) or between 1 and 2000"
         );
         ensure!(
             self.step_delay_ms <= 30_000,
@@ -780,6 +865,15 @@ impl LlmConfig {
             "LLM max_image_width must be between 320 and 4096 pixels"
         );
         ensure!(
+            self.stream_fps.is_finite() && (0.2..=5.0).contains(&self.stream_fps),
+            "LLM stream_fps must be between 0.2 and 5.0 FPS"
+        );
+        ensure!(
+            self.frame_diff_threshold.is_finite()
+                && (0.0..=0.5).contains(&self.frame_diff_threshold),
+            "LLM frame_diff_threshold must be between 0.0 and 0.5"
+        );
+        ensure!(
             self.system_prompt.len() <= 32 * 1024 && !self.system_prompt.contains('\0'),
             "LLM system_prompt must be valid text up to 32 KiB"
         );
@@ -789,7 +883,7 @@ impl LlmConfig {
         );
         validate_env_name(&self.api_key_env, "LLM api_key_env")?;
         if !self.is_skydive() {
-            validate_http_url(&self.base_url, "LLM base_url")?;
+            validate_endpoint_url(&self.base_url, "LLM base_url", self.is_live_stream())?;
             let model = self.model.trim();
             ensure!(
                 !model.is_empty() && model.len() <= 256 && !model.chars().any(char::is_control),
@@ -1110,6 +1204,7 @@ mod tests {
             "openrouter",
             "anthropic",
             "gemini",
+            "gemini-live",
             "ollama",
             "lmstudio",
             "custom",
@@ -1150,6 +1245,21 @@ mod tests {
             LlmProviderKind::parse_loose("skydive"),
             Some(LlmProviderKind::Skydive)
         );
+        assert_eq!(
+            LlmProviderKind::parse_loose("gemini-live"),
+            Some(LlmProviderKind::GeminiLive)
+        );
+        assert_eq!(find_preset("live").unwrap().id, "gemini-live");
+        assert_eq!(LlmConfig::default().max_steps, 0);
+        let mut live_cfg = LlmConfig::default();
+        live_cfg.apply_preset("gemini-live");
+        live_cfg.realtime_game_mode = true;
+        live_cfg.stream_fps = 1.5;
+        live_cfg.frame_diff_threshold = 0.02;
+        assert!(live_cfg.is_live_stream());
+        assert!(!live_cfg.effective_uia_enabled());
+        assert!(live_cfg.effective_coordinate_grid());
+        live_cfg.validate().unwrap();
         assert_eq!(LlmProviderKind::parse_loose("unknown-vendor"), None);
     }
 

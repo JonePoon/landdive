@@ -1045,6 +1045,35 @@ pub async fn probe_report_with_llm_and_stt(
             ProbeSeverity::Info,
         ),
         ProbeCheck::new("agent_mode", llm.agent_mode.label(), ProbeSeverity::Info),
+        ProbeCheck::new(
+            "max_steps",
+            if llm.max_steps == 0 {
+                "unlimited (model decides)".to_owned()
+            } else {
+                format!("{} steps", llm.max_steps)
+            },
+            ProbeSeverity::Info,
+        ),
+        ProbeCheck::new(
+            "realtime_mode",
+            if llm.is_live_stream() {
+                format!(
+                    "live WebSocket stream ({:.1} FPS, diff={:.3}{})",
+                    llm.stream_fps,
+                    llm.frame_diff_threshold,
+                    if llm.realtime_game_mode { ", game mode" } else { "" }
+                )
+            } else if llm.realtime_game_mode {
+                format!(
+                    "game low-latency (2-frame trail, grid={}, diff={:.3})",
+                    llm.effective_coordinate_grid(),
+                    llm.frame_diff_threshold
+                )
+            } else {
+                "standard".to_owned()
+            },
+            ProbeSeverity::Info,
+        ),
         ProbeCheck::new("api_key_source", api_key_source, key_severity),
         ProbeCheck::new("windows_uia", uia_text, uia_sev),
         ProbeCheck::new("instant_commands", instant_text, instant_sev),
