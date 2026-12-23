@@ -47,7 +47,7 @@ const PLACEHOLDER_FAMILIES: &[&str] = &["LastResort", "Last Resort"];
 pub(crate) fn install(ctx: &egui::Context) {
     let ctx = ctx.clone();
     let spawned = std::thread::Builder::new()
-        .name("freefall-fonts".into())
+        .name("landdive-fonts".into())
         .spawn(move || {
             let fallbacks = crate::ink::with_font_system(system_fallbacks);
             if fallbacks.is_empty() {

@@ -1,4 +1,4 @@
-//! Single-instance guard and activation signaling for `freefall --bar`.
+//! Single-instance guard and activation signaling for `landdive --bar`.
 //!
 //! Prevents accidental duplicate control bars while allowing non-bar CLI commands,
 //! `--allow-multiple`, and invocations with distinct `--config` files to run
@@ -147,8 +147,8 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
 }
 
 /// Resolve the Linux/Unix runtime directory for single-instance lock & socket files.
-/// Prefers `$XDG_RUNTIME_DIR/freefall` when `XDG_RUNTIME_DIR` is set and absolute,
-/// falling back to `<temp_dir>/freefall-<uid>`.
+/// Prefers `$XDG_RUNTIME_DIR/landdive` when `XDG_RUNTIME_DIR` is set and absolute,
+/// falling back to `<temp_dir>/landdive-<uid>`.
 #[cfg(unix)]
 pub(crate) fn unix_runtime_dir_from(
     xdg_runtime_dir: Option<&OsStr>,
@@ -160,10 +160,10 @@ pub(crate) fn unix_runtime_dir_from(
     {
         let path = Path::new(xdg);
         if path.is_absolute() {
-            return path.join("freefall");
+            return path.join("landdive");
         }
     }
-    temp_dir.join(format!("freefall-{uid}"))
+    temp_dir.join(format!("landdive-{uid}"))
 }
 
 /// Acquire the single-instance guard for a `--bar` launch.
@@ -353,7 +353,7 @@ mod unix_impl {
             return Ok(preferred.to_path_buf());
         }
         let uid = rustix::process::getuid().as_raw();
-        let fallback = std::env::temp_dir().join(format!("ff-{uid}"));
+        let fallback = std::env::temp_dir().join(format!("ld-{uid}"));
         ensure_private_dir(&fallback)?;
         Ok(fallback)
     }
@@ -452,7 +452,7 @@ mod unix_impl {
                 match lock_file.try_lock() {
                     Ok(()) => bind_primary(lock_file, sock_path),
                     Err(TryLockError::WouldBlock) => bail!(
-                        "Another freefall --bar instance is already running, but its control socket {} did not respond",
+                        "Another landdive --bar instance is already running, but its control socket {} did not respond",
                         sock_path.display()
                     ),
                     Err(TryLockError::Error(e)) => Err(e).with_context(|| {
@@ -734,19 +734,19 @@ mod tests {
         let tmp = Path::new("/tmp");
         assert_eq!(
             unix_runtime_dir_from(Some(OsStr::new("/run/user/1000")), tmp, 1000),
-            PathBuf::from("/run/user/1000/freefall")
+            PathBuf::from("/run/user/1000/landdive")
         );
         assert_eq!(
             unix_runtime_dir_from(None, tmp, 1000),
-            PathBuf::from("/tmp/freefall-1000")
+            PathBuf::from("/tmp/landdive-1000")
         );
         assert_eq!(
             unix_runtime_dir_from(Some(OsStr::new("")), tmp, 1000),
-            PathBuf::from("/tmp/freefall-1000")
+            PathBuf::from("/tmp/landdive-1000")
         );
         assert_eq!(
             unix_runtime_dir_from(Some(OsStr::new("relative/dir")), tmp, 1000),
-            PathBuf::from("/tmp/freefall-1000")
+            PathBuf::from("/tmp/landdive-1000")
         );
     }
 

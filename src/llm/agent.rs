@@ -2,7 +2,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -17,18 +17,22 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     backend::{Backend, Capture, win_hooks::GlobalEscStop, win_uia},
     frame::{FrameEncoding, VideoFrame},
+    history::{TaskOutcome, TaskRecord, now_unix_secs},
     ink::Tone,
     llm::{
-        client::{LlmClient, LlmMessage},
-        config::{AgentMode, LlmConfig, redact_secret},
+        client::{LlmClient, LlmMessage, LlmUsage},
+        config::{AgentMode, LlmConfig, is_loopback_url, redact_secret},
         instant,
-        live::{LiveHost, run_live_goal},
+        live::{ActionResolveResult, BatchExecResult, BoxFuture, LiveHost, run_live_goal},
         prompt::{
-            AgentAction, AgentTurn, build_system_prompt, make_ink_text, parse_agent_turn,
-            resolve_uia_element_action, translate_action,
+            AgentAction, AgentTurn, append_task_memory_context, build_system_prompt,
+            make_ink_text, parse_agent_turn, resolve_uia_element_action, translate_action,
         },
         safety::{build_dry_run_preview, check_dangerous_with_options, is_acting_command},
-        stream::{FrameDiffDetector, LiveFrameBuffer, prepare_video_frame_for_llm},
+        stream::{
+            ActionMarker, FrameDiffDetector, LiveFrameBuffer, markers_from_commands,
+            prepare_video_frame_with_privacy_async,
+        },
     },
     options::{Mode, Options},
     protocol::{Screen, Trace},
@@ -36,10 +40,20 @@ use crate::{
 };
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+const LIVE_FRAME_MAX_AGE: Duration = Duration::from_secs(3);
+const LIVE_FRAME_WAIT_STEP: Duration = Duration::from_millis(1200);
+const LIVE_FRAME_STALL_WAIT: Duration = Duration::from_secs(10);
+const POST_ACTION_FRAME_SYNC_TIMEOUT: Duration = Duration::from_millis(350);
 const COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_HISTORY_MESSAGES: usize = 12;
 const MAX_ASSISTANT_HISTORY_CHARS: usize = 2000;
+const MAX_GOAL_MEMORY_APPS: usize = 8;
+const MAX_GOAL_MEMORY_LESSONS: usize = 4;
 const UIA_MAX_ELEMENTS: usize = 80;
+const MAX_STALE_ACTING_STREAK: u32 = 5;
+const MAX_CONSECUTIVE_PARSE_FAILURES: u32 = 2;
+const SENSITIVE_APP_PAUSE_NOTICE: &str =
+    "检测到敏感密码/安全应用，已暂停截屏上传，请切回普通窗口后继续";
 
 /// Run a standalone CLI / interactive multi-LLM visual agent session.
 pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<()> {
@@ -88,7 +102,6 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
     let (session, events, peer) = session::pair_for_custom_llm(opts, &trace, &backend.capture);
     let capture = backend.capture.clone();
     let screen = backend.screen;
-    let capture_origin = backend.capture_origin();
     let stay_connected = opts.interactive || opts.bar || opts.ui;
 
     let driver = AgentDriver::new(
@@ -97,7 +110,6 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
         llm_client,
         capture,
         screen,
-        capture_origin,
         stay_connected,
         None,
     );
@@ -215,7 +227,6 @@ pub async fn run_controlled(
     let session = session.with_observer(observer.clone());
     let capture = backend.capture.clone();
     let screen = backend.screen;
-    let capture_origin = backend.capture_origin();
 
     let driver = AgentDriver::new(
         opts,
@@ -223,7 +234,6 @@ pub async fn run_controlled(
         llm_client,
         capture,
         screen,
-        capture_origin,
         true,
         Some(observer.clone()),
     );
@@ -265,6 +275,318 @@ pub async fn run_controlled(
     result
 }
 
+#[derive(Clone, Debug, Default)]
+struct GoalStats {
+    steps: u32,
+    input_tokens: u64,
+    output_tokens: u64,
+    estimated_cost_usd: f64,
+    summary: String,
+    stopped_early: bool,
+    privacy_paused: bool,
+    observed_apps: Vec<String>,
+    lessons: Vec<String>,
+}
+
+fn update_goal_stats(stats: &Arc<Mutex<GoalStats>>, f: impl FnOnce(&mut GoalStats)) {
+    if let Ok(mut guard) = stats.lock() {
+        f(&mut guard);
+    }
+}
+
+fn record_observed_app(stats: &Arc<Mutex<GoalStats>>, process_name: &str) {
+    let trimmed = process_name.trim();
+    if trimmed.is_empty()
+        || crate::task_memory::is_sensitive_app_name(trimmed)
+        || crate::policy::is_extra_sensitive_process(trimmed)
+    {
+        return;
+    }
+    update_goal_stats(stats, |s| {
+        if s.observed_apps.len() >= MAX_GOAL_MEMORY_APPS {
+            return;
+        }
+        if !s
+            .observed_apps
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            s.observed_apps.push(trimmed.to_owned());
+        }
+    });
+}
+
+fn record_goal_lesson(stats: &Arc<Mutex<GoalStats>>, lesson: impl Into<String>) {
+    let raw = lesson.into();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    update_goal_stats(stats, |s| {
+        if s.lessons.len() >= MAX_GOAL_MEMORY_LESSONS {
+            return;
+        }
+        if !s
+            .lessons
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            s.lessons.push(trimmed.to_owned());
+        }
+    });
+}
+
+fn compose_effective_context(
+    base_context: &str,
+    dynamic_extra: &str,
+    memory_block: Option<&str>,
+) -> String {
+    let base = base_context.trim();
+    let extra = dynamic_extra.trim();
+    let combined = if extra.is_empty() {
+        base.to_owned()
+    } else if base.is_empty() {
+        extra.to_owned()
+    } else {
+        format!("{base}\n\n{extra}")
+    };
+    append_task_memory_context(&combined, memory_block)
+}
+
+fn build_task_record(
+    goal: &str,
+    llm_cfg: &LlmConfig,
+    outcome: TaskOutcome,
+    stats: &GoalStats,
+    duration_ms: u64,
+    summary_override: Option<&str>,
+    fallback_summary: &str,
+) -> TaskRecord {
+    let model = {
+        let m = llm_cfg.model.trim();
+        if m.is_empty() {
+            llm_cfg.display_label()
+        } else {
+            m.to_owned()
+        }
+    };
+    let mode = if llm_cfg.realtime_game_mode {
+        "Game".to_owned()
+    } else if llm_cfg.is_live_stream() {
+        "Live".to_owned()
+    } else {
+        llm_cfg.agent_mode.short_label().to_owned()
+    };
+    let summary = match summary_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(text) => text.to_owned(),
+        None if !stats.summary.trim().is_empty() => stats.summary.clone(),
+        None => fallback_summary.to_owned(),
+    };
+    TaskRecord {
+        timestamp_unix: now_unix_secs(),
+        goal: goal.to_owned(),
+        model,
+        mode,
+        outcome,
+        steps: stats.steps,
+        input_tokens: stats.input_tokens,
+        output_tokens: stats.output_tokens,
+        estimated_cost_usd: stats.estimated_cost_usd,
+        duration_ms,
+        summary,
+    }
+}
+
+#[cfg(not(test))]
+fn persist_task_history(record: TaskRecord) {
+    crate::history::record_task(record);
+}
+
+#[cfg(test)]
+fn persist_task_history(_record: TaskRecord) {
+    // Skip writing to the real user state directory during unit/integration tests.
+}
+
+fn build_goal_memory_entry(
+    task_memory_enabled: bool,
+    goal: &str,
+    llm_cfg: &LlmConfig,
+    outcome: TaskOutcome,
+    stats: &GoalStats,
+    summary_override: Option<&str>,
+    fallback_summary: &str,
+) -> Option<crate::task_memory::MemoryEntry> {
+    if !task_memory_enabled || stats.privacy_paused {
+        return None;
+    }
+    if stats
+        .observed_apps
+        .iter()
+        .any(|app| crate::task_memory::is_sensitive_app_name(app))
+    {
+        return None;
+    }
+    let model = {
+        let m = llm_cfg.model.trim();
+        if m.is_empty() {
+            llm_cfg.display_label()
+        } else {
+            m.to_owned()
+        }
+    };
+    let mode = if llm_cfg.realtime_game_mode {
+        "Game".to_owned()
+    } else if llm_cfg.is_live_stream() {
+        "Live".to_owned()
+    } else {
+        llm_cfg.agent_mode.short_label().to_owned()
+    };
+    let outcome_str = match outcome {
+        TaskOutcome::Completed => "completed",
+        TaskOutcome::Stopped => "stopped",
+        TaskOutcome::Failed => "failed",
+    };
+    let summary = match summary_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(text) => text.to_owned(),
+        None if !stats.summary.trim().is_empty() => stats.summary.clone(),
+        None => fallback_summary.to_owned(),
+    };
+    Some(crate::task_memory::MemoryEntry {
+        id: String::new(),
+        timestamp_unix: now_unix_secs(),
+        mode,
+        model,
+        goal: goal.to_owned(),
+        outcome: outcome_str.to_owned(),
+        steps: stats.steps,
+        summary,
+        apps: stats.observed_apps.clone(),
+        lessons: stats.lessons.clone(),
+    })
+}
+
+#[cfg(not(test))]
+fn persist_task_memory(entry: crate::task_memory::MemoryEntry) {
+    crate::task_memory::record_entry(entry);
+}
+
+#[cfg(test)]
+fn persist_task_memory(_entry: crate::task_memory::MemoryEntry) {
+    // Skip writing to the real user state directory during unit/integration tests.
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_goal_memory(
+    task_memory_enabled: bool,
+    goal: &str,
+    llm_cfg: &LlmConfig,
+    outcome: TaskOutcome,
+    stats: &GoalStats,
+    summary_override: Option<&str>,
+    fallback_summary: &str,
+) {
+    if let Some(entry) = build_goal_memory_entry(
+        task_memory_enabled,
+        goal,
+        llm_cfg,
+        outcome,
+        stats,
+        summary_override,
+        fallback_summary,
+    ) {
+        persist_task_memory(entry);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn record_goal_memory_to_path(
+    path: &std::path::Path,
+    task_memory_enabled: bool,
+    goal: &str,
+    llm_cfg: &LlmConfig,
+    outcome: TaskOutcome,
+    stats: &GoalStats,
+    summary_override: Option<&str>,
+    fallback_summary: &str,
+) -> Result<bool> {
+    let Some(entry) = build_goal_memory_entry(
+        task_memory_enabled,
+        goal,
+        llm_cfg,
+        outcome,
+        stats,
+        summary_override,
+        fallback_summary,
+    ) else {
+        return Ok(false);
+    };
+    crate::task_memory::record_entry_to_path(path, entry)?;
+    Ok(true)
+}
+
+async fn acquire_fresh_frame_with<F, Fut, OnStall, StallFut>(
+    frame_buffer: &LiveFrameBuffer,
+    max_age: Duration,
+    wait_step: Duration,
+    stall_budget: Duration,
+    mut fallback_capture: F,
+    on_stall: OnStall,
+) -> Result<(Option<u64>, VideoFrame)>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<VideoFrame>>,
+    OnStall: FnOnce(Option<Duration>) -> StallFut,
+    StallFut: std::future::Future<Output = ()>,
+{
+    if let Some((seq, frame)) = frame_buffer.latest_fresh(max_age) {
+        return Ok((Some(seq), frame));
+    }
+
+    let deadline = tokio::time::Instant::now() + stall_budget;
+    let mut on_stall = Some(on_stall);
+    let mut attempt: u32 = 0;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Some((seq, frame)) = frame_buffer
+            .wait_fresh(max_age, wait_step.min(remaining))
+            .await
+        {
+            return Ok((Some(seq), frame));
+        }
+
+        if let Some(cb) = on_stall.take() {
+            cb(frame_buffer.last_captured_age()).await;
+        }
+
+        match fallback_capture().await {
+            Ok(frame) => return Ok((None, frame)),
+            Err(err) => {
+                attempt = attempt.saturating_add(1);
+                let remaining_after =
+                    deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining_after.is_zero() {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Timed out waiting {}s for a fresh screen frame (last frame age: {:?})",
+                            stall_budget.as_secs(),
+                            frame_buffer.last_captured_age()
+                        )
+                    });
+                }
+                let backoff = Duration::from_millis(
+                    (200u64.saturating_mul(u64::from(attempt))).min(1000),
+                )
+                .min(remaining_after);
+                if let Some((seq, frame)) = frame_buffer.wait_fresh(max_age, backoff).await {
+                    return Ok((Some(seq), frame));
+                }
+            }
+        }
+    }
+}
+
 struct AgentDriver {
     mode: Mode,
     llm_cfg: LlmConfig,
@@ -272,8 +594,8 @@ struct AgentDriver {
     grounder_client: Option<LlmClient>,
     capture: Capture,
     screen: Screen,
-    capture_origin: (i32, i32),
     stay_connected: bool,
+    task_memory_enabled: bool,
     initial_prompt: Option<String>,
     base_context: String,
     actions_summary: Option<String>,
@@ -288,7 +610,6 @@ impl AgentDriver {
         llm_client: LlmClient,
         capture: Capture,
         screen: Screen,
-        capture_origin: (i32, i32),
         stay_connected: bool,
         observer: Option<mpsc::UnboundedSender<SessionEvent>>,
     ) -> Self {
@@ -330,13 +651,54 @@ impl AgentDriver {
             grounder_client,
             capture,
             screen,
-            capture_origin,
             stay_connected,
+            task_memory_enabled: opts.task_memory_enabled(),
             initial_prompt,
             base_context,
             actions_summary,
             observer,
         }
+    }
+
+    async fn acquire_fresh_frame(
+        &self,
+        frame_buffer: &LiveFrameBuffer,
+        incoming: &Incoming,
+        step_tag: &str,
+    ) -> Result<(Option<u64>, VideoFrame)> {
+        let capture = &self.capture;
+        acquire_fresh_frame_with(
+            frame_buffer,
+            LIVE_FRAME_MAX_AGE,
+            LIVE_FRAME_WAIT_STEP,
+            LIVE_FRAME_STALL_WAIT,
+            || async move {
+                let raw_jpeg = capture
+                    .jpeg()
+                    .await
+                    .context("Failed to capture screen JPEG")?;
+                Ok(VideoFrame::jpeg(raw_jpeg))
+            },
+            |stale_age| async move {
+                let notice = format!("{step_tag} 等待屏幕画面恢复…");
+                self.emit_log(match stale_age {
+                    Some(age) => format!(
+                        "实时画面已停顿 {:.1}s（超过 {}s 新鲜度阈值），等待屏幕画面恢复…",
+                        age.as_secs_f64(),
+                        LIVE_FRAME_MAX_AGE.as_secs()
+                    ),
+                    None => "实时画面暂不可用，等待屏幕画面恢复…".to_owned(),
+                });
+                Self::send_status(incoming, &notice).await;
+                if let Some(obs) = &self.observer {
+                    let _ = obs.send(SessionEvent::Status {
+                        text: notice,
+                        tone: Tone::Warning,
+                    });
+                }
+            },
+        )
+        .await
     }
 
     fn emit_log(&self, message: String) {
@@ -381,7 +743,8 @@ impl AgentDriver {
         .await;
     }
 
-    async fn run(self, peer: session::Peer) -> Result<()> {
+    async fn run(mut self, peer: session::Peer) -> Result<()> {
+        crate::policy::apply_policy_to_llm_config(&mut self.llm_cfg);
         let session::Peer {
             incoming,
             outgoing,
@@ -474,10 +837,14 @@ impl AgentDriver {
 
             goal_counter += 1;
             self.emit_log(format!("Goal #{goal_counter}: {goal}"));
+            let goal_started = Instant::now();
+            let goal_stats = Arc::new(Mutex::new(GoalStats::default()));
 
             // Drain stale acks from any prior interrupted goal.
             while ack_rx.try_recv().is_ok() {}
 
+            let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<String>();
+            let mut active_goal_rx = goal_rx;
             let goal_outcome = {
                 let run_fut = self.execute_goal(
                     goal_counter,
@@ -486,6 +853,8 @@ impl AgentDriver {
                     &mut ack_rx,
                     &dynamic_context,
                     &frame_buffer,
+                    &mut steer_rx,
+                    &goal_stats,
                 );
                 let esc_fut = async {
                     if let Some((_, rx)) = &mut esc_guard {
@@ -494,23 +863,71 @@ impl AgentDriver {
                         std::future::pending::<()>().await;
                     }
                 };
+                // Forward mid-task user text as live steering unless the user explicitly enters
+                // a stop/reset command (`stop`, `停止`, `/new ...`), preserving context just like Skydive!
+                let steer_pump = async {
+                    if !self.stay_connected {
+                        return std::future::pending::<GoalOutcome>().await;
+                    }
+                    loop {
+                        match active_goal_rx.recv().await {
+                            Some(next) => {
+                                let lower = next.trim().to_ascii_lowercase();
+                                if matches!(lower.as_str(), "stop" | "停" | "停止" | "取消" | "/stop") {
+                                    return GoalOutcome::UserStopped;
+                                }
+                                if let Some(fresh) = next
+                                    .trim()
+                                    .strip_prefix("/new ")
+                                    .or_else(|| next.trim().strip_prefix("新任务 "))
+                                {
+                                    return GoalOutcome::Preempted(fresh.trim().to_owned());
+                                }
+                                let _ = steer_tx.send(next);
+                            }
+                            None => return GoalOutcome::ChannelClosed,
+                        }
+                    }
+                };
                 tokio::select! {
                     biased;
                     _ = esc_fut => GoalOutcome::EmergencyStop,
-                    new_goal = goal_rx.recv(), if self.stay_connected => {
-                        match new_goal {
-                            Some(next) => GoalOutcome::Preempted(next),
-                            None => GoalOutcome::ChannelClosed,
-                        }
-                    }
+                    outcome = steer_pump => outcome,
                     res = run_fut => GoalOutcome::Finished(res),
                 }
             };
+            goal_rx = active_goal_rx;
+            let duration_ms = goal_started
+                .elapsed()
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            let stats_snapshot = goal_stats
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
 
             match goal_outcome {
                 GoalOutcome::EmergencyStop => {
                     Self::send_release(&incoming, goal_counter).await;
                     let msg = "已通过双按 Esc 紧急停止 (Emergency stopped)";
+                    persist_task_history(build_task_record(
+                        &goal,
+                        &self.llm_cfg,
+                        TaskOutcome::Stopped,
+                        &stats_snapshot,
+                        duration_ms,
+                        Some(msg),
+                        msg,
+                    ));
+                    record_goal_memory(
+                        self.task_memory_enabled,
+                        &goal,
+                        &self.llm_cfg,
+                        TaskOutcome::Stopped,
+                        &stats_snapshot,
+                        Some(msg),
+                        msg,
+                    );
                     self.emit_log(msg.to_owned());
                     Self::send_status(&incoming, msg).await;
                     if let Some(obs) = &self.observer {
@@ -534,13 +951,92 @@ impl AgentDriver {
                         break;
                     }
                 }
+                GoalOutcome::UserStopped => {
+                    Self::send_release(&incoming, goal_counter).await;
+                    let msg = "已按用户指令停止当前任务";
+                    persist_task_history(build_task_record(
+                        &goal,
+                        &self.llm_cfg,
+                        TaskOutcome::Stopped,
+                        &stats_snapshot,
+                        duration_ms,
+                        Some(msg),
+                        msg,
+                    ));
+                    record_goal_memory(
+                        self.task_memory_enabled,
+                        &goal,
+                        &self.llm_cfg,
+                        TaskOutcome::Stopped,
+                        &stats_snapshot,
+                        Some(msg),
+                        msg,
+                    );
+                    self.emit_log(msg.to_owned());
+                    Self::send_status(&incoming, msg).await;
+                    if let Some(obs) = &self.observer {
+                        let _ = obs.send(SessionEvent::Status {
+                            text: msg.to_owned(),
+                            tone: Tone::Warning,
+                        });
+                    }
+                    if !self.stay_connected {
+                        let _ = Self::send_dc_recv(
+                            &incoming,
+                            json!({ "type": "session.closed", "reason": "user_stopped" }),
+                        )
+                        .await;
+                        break;
+                    }
+                }
                 GoalOutcome::Preempted(next_goal) => {
                     Self::send_release(&incoming, goal_counter).await;
+                    persist_task_history(build_task_record(
+                        &goal,
+                        &self.llm_cfg,
+                        TaskOutcome::Stopped,
+                        &stats_snapshot,
+                        duration_ms,
+                        Some("已切换至新任务"),
+                        "已切换至新任务",
+                    ));
+                    record_goal_memory(
+                        self.task_memory_enabled,
+                        &goal,
+                        &self.llm_cfg,
+                        TaskOutcome::Stopped,
+                        &stats_snapshot,
+                        Some("已切换至新任务"),
+                        "已切换至新任务",
+                    );
                     self.emit_log("Switching to newer user instruction".into());
                     pending_goal = Some(next_goal);
                 }
                 GoalOutcome::ChannelClosed => break,
                 GoalOutcome::Finished(Ok(())) => {
+                    let outcome = if stats_snapshot.stopped_early {
+                        TaskOutcome::Stopped
+                    } else {
+                        TaskOutcome::Completed
+                    };
+                    persist_task_history(build_task_record(
+                        &goal,
+                        &self.llm_cfg,
+                        outcome,
+                        &stats_snapshot,
+                        duration_ms,
+                        None,
+                        "任务已完成",
+                    ));
+                    record_goal_memory(
+                        self.task_memory_enabled,
+                        &goal,
+                        &self.llm_cfg,
+                        outcome,
+                        &stats_snapshot,
+                        None,
+                        "任务已完成",
+                    );
                     preserve_last_status = true;
                     if !self.stay_connected {
                         sleep(Duration::from_millis(120)).await;
@@ -556,12 +1052,31 @@ impl AgentDriver {
                     preserve_last_status = true;
                     let secret = self.llm_cfg.resolve_api_key();
                     let clean = redact_secret(&format!("{err:#}"), secret.as_deref());
+                    let err_summary = format!("执行失败: {clean}");
+                    persist_task_history(build_task_record(
+                        &goal,
+                        &self.llm_cfg,
+                        TaskOutcome::Failed,
+                        &stats_snapshot,
+                        duration_ms,
+                        Some(&err_summary),
+                        &err_summary,
+                    ));
+                    record_goal_memory(
+                        self.task_memory_enabled,
+                        &goal,
+                        &self.llm_cfg,
+                        TaskOutcome::Failed,
+                        &stats_snapshot,
+                        Some(&err_summary),
+                        &err_summary,
+                    );
                     eprintln!("[LLM ERROR] {clean}");
-                    self.emit_log(format!("执行失败: {clean}"));
-                    Self::send_status(&incoming, &format!("执行失败: {clean}")).await;
+                    self.emit_log(err_summary.clone());
+                    Self::send_status(&incoming, &err_summary).await;
                     if let Some(obs) = &self.observer {
                         let _ = obs.send(SessionEvent::Status {
-                            text: format!("执行失败: {clean}"),
+                            text: err_summary,
                             tone: Tone::Error,
                         });
                     }
@@ -620,23 +1135,60 @@ impl AgentDriver {
         let outcomes = wait_for_command_results(ack_rx, &expected_ids).await?;
         let mut notes = Vec::with_capacity(expected_ids.len());
         let mut confirm_rejected = false;
+        let mut succeeded_count = 0usize;
+        let mut failed_count = 0usize;
+        let mut executed_kinds = Vec::with_capacity(expected_ids.len());
         for id in &expected_ids {
             let kind = id_to_kind
                 .get(id)
                 .map(String::as_str)
                 .unwrap_or("command");
             let ok = outcomes.get(id).copied().unwrap_or(false);
-            if !ok && kind == "computer.confirm" {
-                confirm_rejected = true;
+            if ok {
+                succeeded_count += 1;
+            } else {
+                failed_count += 1;
+            }
+            if kind == "computer.confirm" {
+                crate::policy::record_audit(
+                    "gui",
+                    "confirm_dangerous",
+                    id,
+                    ok,
+                    if ok {
+                        "用户批准高危操作确认"
+                    } else {
+                        "用户拒绝或超时取消高危操作确认"
+                    },
+                );
+                if !ok {
+                    confirm_rejected = true;
+                }
+            } else {
+                executed_kinds.push(kind);
             }
             notes.push(format!(
                 "- {kind}: {}",
                 if ok { "succeeded" } else { "failed" }
             ));
         }
+        if !executed_kinds.is_empty() {
+            let summary_target = executed_kinds.join(",");
+            let detail = format!(
+                "goal={goal_id} step={step} ok={succeeded_count} fail={failed_count}"
+            );
+            crate::policy::record_audit(
+                "gui",
+                "exec_batch",
+                &summary_target,
+                !confirm_rejected && failed_count == 0,
+                &detail,
+            );
+        }
         Ok((notes, confirm_rejected))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_goal(
         &self,
         goal_id: u64,
@@ -645,12 +1197,15 @@ impl AgentDriver {
         ack_rx: &mut mpsc::UnboundedReceiver<Value>,
         dynamic_context: &Arc<Mutex<String>>,
         frame_buffer: &Arc<LiveFrameBuffer>,
+        steering_rx: &mut mpsc::UnboundedReceiver<String>,
+        goal_stats: &Arc<Mutex<GoalStats>>,
     ) -> Result<()> {
         // Level 1: Zero-model instant local command routing (~1ms, 0 tokens).
         if self.llm_cfg.instant_commands
             && !self.llm_cfg.realtime_game_mode
             && let Some(matched) = instant::try_match(goal)
         {
+            update_goal_stats(goal_stats, |s| s.steps = 1);
             self.emit_log(format!(
                 "Instant command (0 tokens): {}",
                 matched.description
@@ -675,6 +1230,10 @@ impl AgentDriver {
                 let notice = "高危操作未获确认，当前任务已停止。";
                 self.emit_log(notice.to_owned());
                 Self::send_status(incoming, notice).await;
+                update_goal_stats(goal_stats, |s| {
+                    s.stopped_early = true;
+                    s.summary = notice.to_owned();
+                });
                 return Ok(());
             }
 
@@ -687,8 +1246,24 @@ impl AgentDriver {
             };
             self.emit_log(summary.clone());
             Self::send_status(incoming, &summary).await;
+            update_goal_stats(goal_stats, |s| s.summary = summary.clone());
             return Ok(());
         }
+
+        // Recall relevant cross-session task memory once per goal (shared by Gemini Live and multi-LLM loops).
+        let recalled_memory = if self.task_memory_enabled {
+            let recalled = crate::task_memory::recall_for_goal(
+                goal,
+                crate::task_memory::DEFAULT_MAX_INJECT_ENTRIES,
+                crate::task_memory::DEFAULT_MAX_INJECT_CHARS,
+            );
+            if recalled.is_some() {
+                self.emit_log("已加载跨会话任务记忆上下文".to_owned());
+            }
+            recalled
+        } else {
+            None
+        };
 
         // Route Gemini Live real-time screen-share WebSocket provider to the bidirectional live engine.
         if self.llm_cfg.is_live_stream() {
@@ -697,28 +1272,21 @@ impl AgentDriver {
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or_default();
-                if extra.is_empty() {
-                    self.base_context.clone()
-                } else if self.base_context.is_empty() {
-                    extra
-                } else {
-                    format!("{}\n\n{extra}", self.base_context)
-                }
+                compose_effective_context(&self.base_context, &extra, recalled_memory.as_deref())
             };
             struct DriverLiveHost<'a> {
                 driver: &'a AgentDriver,
                 goal_id: u64,
                 incoming: &'a Incoming,
                 ack_rx: &'a mut mpsc::UnboundedReceiver<Value>,
+                frame_buffer: &'a Arc<LiveFrameBuffer>,
+                goal_stats: &'a Arc<Mutex<GoalStats>>,
             }
             impl LiveHost for DriverLiveHost<'_> {
                 fn log(&mut self, msg: String) {
                     self.driver.emit_log(msg);
                 }
-                fn status<'a>(
-                    &'a mut self,
-                    msg: String,
-                ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+                fn status<'a>(&'a mut self, msg: String) -> BoxFuture<'a, ()> {
                     Box::pin(async move {
                         AgentDriver::send_status(self.incoming, &msg).await;
                     })
@@ -728,10 +1296,9 @@ impl AgentDriver {
                     step: u32,
                     commands: Vec<Value>,
                     hint: String,
-                ) -> std::pin::Pin<
-                    Box<dyn std::future::Future<Output = Result<(Vec<String>, bool)>> + Send + 'a>,
-                > {
+                ) -> BoxFuture<'a, BatchExecResult> {
                     Box::pin(async move {
+                        update_goal_stats(self.goal_stats, |s| s.steps = s.steps.max(step));
                         let prepared = apply_command_policy(
                             commands,
                             &hint,
@@ -753,23 +1320,168 @@ impl AgentDriver {
                             .await
                     })
                 }
+                fn resolve_action<'a>(
+                    &'a mut self,
+                    action: &'a AgentAction,
+                ) -> BoxFuture<'a, ActionResolveResult> {
+                    Box::pin(async move {
+                        let use_uia = self.driver.mode == Mode::Windows
+                            && self.driver.llm_cfg.effective_uia_enabled();
+                        let uia = if use_uia {
+                            let ((origin_x, origin_y), (cap_w, cap_h)) =
+                                self.driver.capture.live_geometry();
+                            win_uia::snapshot_foreground_with_capture(
+                                self.driver.screen.width,
+                                self.driver.screen.height,
+                                origin_x,
+                                origin_y,
+                                cap_w,
+                                cap_h,
+                                UIA_MAX_ELEMENTS,
+                            )
+                            .await
+                        } else {
+                            None
+                        };
+                        if let Some(snap) = uia.as_ref()
+                            && is_sensitive_foreground(snap)
+                        {
+                            crate::policy::record_audit(
+                                "gui",
+                                "privacy_pause",
+                                &snap.process_name,
+                                false,
+                                SENSITIVE_APP_PAUSE_NOTICE,
+                            );
+                            update_goal_stats(self.goal_stats, |s| {
+                                s.privacy_paused = true;
+                                s.stopped_early = true;
+                                s.summary = SENSITIVE_APP_PAUSE_NOTICE.to_owned();
+                            });
+                            self.driver.emit_log(SENSITIVE_APP_PAUSE_NOTICE.to_owned());
+                            AgentDriver::send_status(self.incoming, SENSITIVE_APP_PAUSE_NOTICE)
+                                .await;
+                            return Err(SENSITIVE_APP_PAUSE_NOTICE.to_owned());
+                        }
+                        if let Some(snap) = uia.as_ref() {
+                            record_observed_app(self.goal_stats, &snap.process_name);
+                        }
+                        match resolve_uia_element_action(action, uia.as_ref(), self.driver.screen) {
+                            Ok(Some(cmds)) => return Ok(Some(cmds)),
+                            Err(err) => return Err(err),
+                            Ok(None) => {}
+                        }
+                        if let AgentAction::Point {
+                            target,
+                            button,
+                            count,
+                        } = action
+                            && let Some(grounder) = &self.driver.grounder_client
+                        {
+                            let (_, raw_frame) = self
+                                .driver
+                                .acquire_fresh_frame(self.frame_buffer, self.incoming, "[定位器]")
+                                .await
+                                .map_err(|e| format!("Capture failed for grounder: {e:#}"))?;
+                            let sensitive_rects = uia
+                                .as_ref()
+                                .map(|s| {
+                                    clamp_sensitive_rects(
+                                        &s.sensitive_rects,
+                                        self.driver.screen.width,
+                                        self.driver.screen.height,
+                                    )
+                                })
+                                .unwrap_or_default();
+                            // Always pass a clean, privacy-masked frame (no grid, no click/drag markers) to Grounder.
+                            let prepared_frames = prepare_video_frame_with_privacy_async(
+                                &raw_frame,
+                                self.driver.screen.width,
+                                self.driver.screen.height,
+                                self.driver.llm_cfg.max_image_width,
+                                false,
+                                &[],
+                                &sensitive_rects,
+                            )
+                            .await
+                            .map_err(|e| format!("Failed preparing clean grounder frame: {e:#}"))?;
+                            let clean_meta = prepared_frames.annotated.prepared;
+                            let clean_b64 = BASE64.encode(&prepared_frames.clean_jpeg);
+                            match grounder
+                                .locate_target(
+                                    &clean_b64,
+                                    clean_meta.sent_width,
+                                    clean_meta.sent_height,
+                                    target,
+                                )
+                                .await
+                            {
+                                Ok(Some((gx, gy))) => {
+                                    let px = (gx * clean_meta.scale_x)
+                                        .round()
+                                        .clamp(0.0, f64::from(self.driver.screen.width.saturating_sub(1)))
+                                        as i64;
+                                    let py = (gy * clean_meta.scale_y)
+                                        .round()
+                                        .clamp(0.0, f64::from(self.driver.screen.height.saturating_sub(1)))
+                                        as i64;
+                                    return Ok(Some(vec![json!({
+                                        "type": "computer.click",
+                                        "x": px,
+                                        "y": py,
+                                        "button": button,
+                                        "count": (*count).clamp(1, 3),
+                                    })]));
+                                }
+                                Ok(None) => return Ok(None),
+                                Err(err) => {
+                                    let g_secret = self
+                                        .driver
+                                        .llm_cfg
+                                        .grounder
+                                        .as_ref()
+                                        .and_then(|g| g.resolve_api_key());
+                                    let clean_err =
+                                        redact_secret(&format!("{err:#}"), g_secret.as_deref());
+                                    record_goal_lesson(
+                                        self.goal_stats,
+                                        format!("定位「{target}」失败，需改用更具体描述或像素坐标"),
+                                    );
+                                    return Err(format!("Grounder failed: {clean_err}"));
+                                }
+                            }
+                        }
+                        Ok(None)
+                    })
+                }
             }
             let mut host = DriverLiveHost {
                 driver: self,
                 goal_id,
                 incoming,
                 ack_rx,
+                frame_buffer,
+                goal_stats,
             };
-            return run_live_goal(
+            let live_res = run_live_goal(
                 goal,
                 self.screen,
                 &self.llm_cfg,
                 &effective_context,
                 frame_buffer,
                 Some(&self.capture),
+                steering_rx,
                 &mut host,
             )
             .await;
+            if live_res.is_ok() {
+                update_goal_stats(goal_stats, |s| {
+                    if s.summary.is_empty() {
+                        s.summary = "Gemini Live 任务已完成".to_owned();
+                    }
+                });
+            }
+            return live_res;
         }
 
         let mut history: Vec<LlmMessage> = Vec::new();
@@ -787,22 +1499,75 @@ impl AgentDriver {
         let mut diff_detector = FrameDiffDetector::new();
         let mut last_frame_seq: u64 = 0;
         let mut prev_turn_was_passive = false;
+        let mut last_markers: Vec<ActionMarker> = Vec::new();
+        let mut stale_acting_streak: u32 = 0;
+        let mut consecutive_parse_failures: u32 = 0;
+        let mut total_usage = LlmUsage::default();
+        let mut total_cost_usd: f64 = 0.0;
+        let primary_free_local =
+            is_free_local_preset(&self.llm_cfg.preset, &self.llm_cfg.base_url);
         let mut step: u32 = 0;
 
         loop {
-            step = step.saturating_add(1);
-            if max_steps > 0 && step > max_steps {
-                let msg = format!("已达最大步数限制 ({max_steps} 步)");
+            if should_trip_budget_circuit(total_cost_usd, self.llm_cfg.max_budget_usd) {
+                let limit = self.llm_cfg.max_budget_usd.unwrap_or(0.0);
+                Self::send_release(incoming, goal_id).await;
+                let usage_desc = format_usage_summary(total_usage, total_cost_usd);
+                let msg = format!(
+                    "已触发单任务费用熔断：预估费用 ${total_cost_usd:.4} 达到上限 ${limit:.4}（{usage_desc}）"
+                );
                 self.emit_log(msg.clone());
                 Self::send_status(incoming, &msg).await;
+                if let Some(obs) = &self.observer {
+                    let _ = obs.send(SessionEvent::Status {
+                        text: msg.clone(),
+                        tone: Tone::Warning,
+                    });
+                }
+                record_goal_lesson(
+                    goal_stats,
+                    "任务触发单任务费用上限熔断，后续应减少无效步数",
+                );
+                update_goal_stats(goal_stats, |s| {
+                    s.stopped_early = true;
+                    s.summary = msg;
+                });
                 return Ok(());
             }
+
+            step = step.saturating_add(1);
+            if max_steps > 0 && step > max_steps {
+                let usage_tail = format_usage_summary(total_usage, total_cost_usd);
+                let msg = if usage_tail.is_empty() {
+                    format!("已达最大步数限制 ({max_steps} 步)")
+                } else {
+                    format!("已达最大步数限制 ({max_steps} 步 · {usage_tail})")
+                };
+                self.emit_log(msg.clone());
+                Self::send_status(incoming, &msg).await;
+                update_goal_stats(goal_stats, |s| {
+                    s.stopped_early = true;
+                    s.summary = msg;
+                });
+                return Ok(());
+            }
+            update_goal_stats(goal_stats, |s| s.steps = step);
 
             let step_tag = if max_steps == 0 {
                 format!("[第 {step} 步]")
             } else {
                 format!("[{step}/{max_steps}]")
             };
+
+            // Collect any live mid-task user corrections/instructions sent while previous step ran.
+            let mut live_steerings = Vec::new();
+            while let Ok(note) = steering_rx.try_recv() {
+                let t = note.trim();
+                if !t.is_empty() {
+                    self.emit_log(format!("Live steering received: {t}"));
+                    live_steerings.push(t.to_owned());
+                }
+            }
 
             Self::send_status(
                 incoming,
@@ -813,62 +1578,167 @@ impl AgentDriver {
             )
             .await;
 
-            // 1. Grab latest live screen frame from the shared `LiveFrameBuffer` (zero-decode when raw)
-            //    with optional zero-model change gating during passive wait phases.
-            let stream_frame = {
-                let gate_threshold = if self.llm_cfg.realtime_game_mode && prev_turn_was_passive {
-                    self.llm_cfg.frame_diff_threshold
-                } else {
-                    0.0
-                };
-                let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
-                loop {
-                    let live_raw = if let Some((seq, frame)) = frame_buffer.latest() {
-                        last_frame_seq = seq;
-                        frame
-                    } else {
-                        let raw_jpeg = self
-                            .capture
-                            .jpeg()
-                            .await
-                            .context("Failed to capture screen JPEG")?;
-                        VideoFrame::jpeg(raw_jpeg)
-                    };
-                    let prepared = prepare_video_frame_for_llm(
-                        &live_raw,
-                        self.screen.width,
-                        self.screen.height,
-                        self.llm_cfg.max_image_width,
-                        draw_grid,
-                    )?;
-                    if gate_threshold <= 0.0
-                        || tokio::time::Instant::now() >= wait_deadline
-                        || diff_detector.peek_diff(&prepared.signature) >= gate_threshold
-                    {
-                        diff_detector.commit(prepared.signature.clone());
-                        break prepared;
-                    }
-                    let _ = frame_buffer
-                        .wait_next(last_frame_seq, Duration::from_millis(180))
-                        .await;
-                }
-            };
-            let prepared = stream_frame.prepared;
-            let b64 = BASE64.encode(&prepared.jpeg);
+            // 1. After an acting step, wait briefly for a post-action frame so screenshot & UIA stay synchronized.
+            if step > 1 && !prev_turn_was_passive {
+                let _ = frame_buffer
+                    .wait_next(last_frame_seq, POST_ACTION_FRAME_SYNC_TIMEOUT)
+                    .await;
+            }
 
-            // 2. Capture raw physical-coordinate Windows UIA snapshot (automatically skipped in game mode).
+            // 2. Capture raw physical-coordinate Windows UIA snapshot using live capture geometry
+            //    (automatically skipped in game mode). Must run before frame encoding so sensitive
+            //    password fields / security apps are masked or blocked before any upload.
             let raw_uia_opt = if use_uia {
-                win_uia::snapshot_foreground(
+                let ((origin_x, origin_y), (cap_w, cap_h)) = self.capture.live_geometry();
+                win_uia::snapshot_foreground_with_capture(
                     self.screen.width,
                     self.screen.height,
-                    self.capture_origin.0,
-                    self.capture_origin.1,
+                    origin_x,
+                    origin_y,
+                    cap_w,
+                    cap_h,
                     UIA_MAX_ELEMENTS,
                 )
                 .await
             } else {
                 None
             };
+
+            if let Some(snap) = raw_uia_opt.as_ref()
+                && is_sensitive_foreground(snap)
+            {
+                crate::policy::record_audit(
+                    "gui",
+                    "privacy_pause",
+                    &snap.process_name,
+                    false,
+                    SENSITIVE_APP_PAUSE_NOTICE,
+                );
+                Self::send_release(incoming, goal_id).await;
+                self.emit_log(SENSITIVE_APP_PAUSE_NOTICE.to_owned());
+                Self::send_status(incoming, SENSITIVE_APP_PAUSE_NOTICE).await;
+                if let Some(obs) = &self.observer {
+                    let _ = obs.send(SessionEvent::Status {
+                        text: SENSITIVE_APP_PAUSE_NOTICE.to_owned(),
+                        tone: Tone::Warning,
+                    });
+                }
+                update_goal_stats(goal_stats, |s| {
+                    s.privacy_paused = true;
+                    s.stopped_early = true;
+                    s.summary = SENSITIVE_APP_PAUSE_NOTICE.to_owned();
+                });
+                return Ok(());
+            }
+            if let Some(snap) = raw_uia_opt.as_ref() {
+                record_observed_app(goal_stats, &snap.process_name);
+            }
+
+            let sensitive_rects = raw_uia_opt
+                .as_ref()
+                .map(|snap| {
+                    clamp_sensitive_rects(
+                        &snap.sensitive_rects,
+                        self.screen.width,
+                        self.screen.height,
+                    )
+                })
+                .unwrap_or_default();
+
+            // 3. Grab latest live screen frame from the shared `LiveFrameBuffer`, apply privacy masking
+            //    off-executor via `spawn_blocking`, produce both annotated (primary) and clean (grounder)
+            //    privacy-masked JPEGs, and measure visual change.
+            let (agent_frames, frame_delta) = {
+                let gate_threshold = if self.llm_cfg.realtime_game_mode
+                    && prev_turn_was_passive
+                    && live_steerings.is_empty()
+                {
+                    self.llm_cfg.frame_diff_threshold
+                } else {
+                    0.0
+                };
+                let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+                loop {
+                    let (seq_opt, live_raw) = self
+                        .acquire_fresh_frame(frame_buffer, incoming, &step_tag)
+                        .await?;
+                    if let Some(seq) = seq_opt {
+                        last_frame_seq = seq;
+                    }
+                    let prepared_frames = prepare_video_frame_with_privacy_async(
+                        &live_raw,
+                        self.screen.width,
+                        self.screen.height,
+                        self.llm_cfg.max_image_width,
+                        draw_grid,
+                        &last_markers,
+                        &sensitive_rects,
+                    )
+                    .await?;
+                    let delta = diff_detector.peek_diff(&prepared_frames.annotated.signature);
+                    if gate_threshold <= 0.0
+                        || tokio::time::Instant::now() >= wait_deadline
+                        || delta >= gate_threshold
+                    {
+                        diff_detector.commit(prepared_frames.annotated.signature.clone());
+                        break (prepared_frames, delta);
+                    }
+                    let _ = frame_buffer
+                        .wait_next(last_frame_seq, Duration::from_millis(180))
+                        .await;
+                }
+            };
+            let prepared = agent_frames.annotated.prepared;
+            let clean_jpeg = agent_frames.clean_jpeg;
+            let b64 = BASE64.encode(&prepared.jpeg);
+
+            // Detect action stall (e.g. clicking the wrong coordinate repeatedly with zero visual response).
+            if step > 1 && !prev_turn_was_passive && frame_delta < 0.004 {
+                stale_acting_streak += 1;
+                if stale_acting_streak == 2 {
+                    record_goal_lesson(
+                        goal_stats,
+                        format!(
+                            "第 {step} 步连续 2 次操作后画面无明显变化，需先确认窗口焦点或改用 UIA/精准坐标"
+                        ),
+                    );
+                }
+            } else {
+                stale_acting_streak = 0;
+            }
+            if should_trip_stale_circuit(stale_acting_streak) {
+                Self::send_release(incoming, goal_id).await;
+                let usage_tail = format_usage_summary(total_usage, total_cost_usd);
+                let msg = if usage_tail.is_empty() {
+                    format!(
+                        "连续 {stale_acting_streak} 步操作后画面无明显变化，已自动暂停熔断（请检查目标窗口焦点或调整指令）。"
+                    )
+                } else {
+                    format!(
+                        "连续 {stale_acting_streak} 步操作后画面无明显变化，已自动暂停熔断（{usage_tail}）。"
+                    )
+                };
+                self.emit_log(msg.clone());
+                Self::send_status(incoming, &msg).await;
+                if let Some(obs) = &self.observer {
+                    let _ = obs.send(SessionEvent::Status {
+                        text: msg.clone(),
+                        tone: Tone::Warning,
+                    });
+                }
+                record_goal_lesson(
+                    goal_stats,
+                    format!(
+                        "连续 {stale_acting_streak} 步画面无变化触发停滞熔断，下次需核对窗口焦点与目标控件"
+                    ),
+                );
+                update_goal_stats(goal_stats, |s| {
+                    s.stopped_early = true;
+                    s.summary = msg;
+                });
+                return Ok(());
+            }
+
             let uia_prompt = raw_uia_opt
                 .as_ref()
                 .map(|snap| {
@@ -896,12 +1766,21 @@ impl AgentDriver {
             } else {
                 format!(
                     "User goal: {goal}\n\
-                     {step_desc} Current screenshot resolution: {}x{}.\n\
+                     {step_desc} Current screenshot resolution: {}x{} (visual_change={frame_delta:.3}).\n\
                      Previous step feedback:\n{last_feedback}\n\
                      Verify the updated screen and emit the next JSON turn (or set done=true if complete).",
                     prepared.sent_width, prepared.sent_height
                 )
             };
+            if stale_acting_streak >= 2 {
+                user_text.push_str(&format!(
+                    "\n\n[STALL ALERT x{stale_acting_streak}]: The screen barely changed (delta={frame_delta:.4}) after your last acting commands. Inspect the red/yellow click/drag marker drawn on the screenshot—your previous coordinates likely missed the target or the window lacks focus. Adjust (x, y), use a keyboard hotkey, or try a different strategy!"
+                ));
+            }
+            if !live_steerings.is_empty() {
+                user_text.push_str("\n\n[LIVE USER STEERING / CORRECTION]:\n");
+                user_text.push_str(&live_steerings.join("\n"));
+            }
             if let Some(uia) = uia_prompt {
                 user_text.push_str("\n\n[Windows UIA Elements]\n");
                 user_text.push_str(&uia);
@@ -932,13 +1811,7 @@ impl AgentDriver {
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or_default();
-                if extra.is_empty() {
-                    self.base_context.clone()
-                } else if self.base_context.is_empty() {
-                    extra
-                } else {
-                    format!("{}\n\n{extra}", self.base_context)
-                }
+                compose_effective_context(&self.base_context, &extra, recalled_memory.as_deref())
             };
 
             let system_prompt = build_system_prompt(
@@ -949,16 +1822,68 @@ impl AgentDriver {
                 self.mode == Mode::Windows,
             );
 
-            // 4. Query primary vision LLM provider (Planner).
+            // 4. Query primary vision LLM provider (with streaming status preview when supported).
             Self::send_status(
                 incoming,
                 &format!("{step_tag} {mode_label} · 模型推理中 ({model_name})…"),
             )
             .await;
-            let raw_reply = self
+            let obs_preview = self.observer.clone();
+            let reply_with_usage = self
                 .llm_client
-                .chat_vision(&system_prompt, &history)
+                .chat_vision_streaming_with_usage(&system_prompt, &history, move |preview| {
+                    if let Some(obs) = &obs_preview {
+                        let _ = obs.send(SessionEvent::Status {
+                            text: format!("▶ {preview}"),
+                            tone: Tone::Info,
+                        });
+                    }
+                })
                 .await?;
+            let raw_reply = reply_with_usage.text;
+            if let Some(step_usage) = reply_with_usage.usage {
+                total_usage.add_assign(step_usage);
+                if !primary_free_local {
+                    total_cost_usd += step_usage.estimate_cost_usd(model_name);
+                }
+                update_goal_stats(goal_stats, |s| {
+                    s.input_tokens = total_usage.prompt_tokens;
+                    s.output_tokens = total_usage.completion_tokens;
+                    s.estimated_cost_usd = total_cost_usd;
+                });
+                self.emit_log(format!(
+                    "Step {step} usage: +{} tok (in:{}/out:{}) | task total: {}",
+                    step_usage.total_tokens(),
+                    step_usage.prompt_tokens,
+                    step_usage.completion_tokens,
+                    format_usage_summary(total_usage, total_cost_usd)
+                ));
+                if should_trip_budget_circuit(total_cost_usd, self.llm_cfg.max_budget_usd) {
+                    let limit = self.llm_cfg.max_budget_usd.unwrap_or(0.0);
+                    Self::send_release(incoming, goal_id).await;
+                    let usage_desc = format_usage_summary(total_usage, total_cost_usd);
+                    let msg = format!(
+                        "已触发单任务费用熔断：预估费用 ${total_cost_usd:.4} 超过上限 ${limit:.4}（{usage_desc}）"
+                    );
+                    self.emit_log(msg.clone());
+                    Self::send_status(incoming, &msg).await;
+                    if let Some(obs) = &self.observer {
+                        let _ = obs.send(SessionEvent::Status {
+                            text: msg.clone(),
+                            tone: Tone::Warning,
+                        });
+                    }
+                    record_goal_lesson(
+                        goal_stats,
+                        "任务触发单任务费用上限熔断，后续应减少无效步数",
+                    );
+                    update_goal_stats(goal_stats, |s| {
+                        s.stopped_early = true;
+                        s.summary = msg;
+                    });
+                    return Ok(());
+                }
+            }
 
             let assistant_record: String = raw_reply
                 .chars()
@@ -970,8 +1895,27 @@ impl AgentDriver {
                 image_jpeg_b64: None,
             });
 
-            // 5. Parse structured turn.
-            let turn = parse_agent_turn(&raw_reply)?;
+            // 5. Parse structured turn (recover gracefully if model output was truncated JSON).
+            let turn = match parse_agent_turn(&raw_reply) {
+                Ok(t) => {
+                    consecutive_parse_failures = 0;
+                    t
+                }
+                Err(parse_err) => {
+                    consecutive_parse_failures += 1;
+                    self.emit_log(format!(
+                        "Step {step} JSON parse failed ({consecutive_parse_failures}/{MAX_CONSECUTIVE_PARSE_FAILURES}): {parse_err:#}"
+                    ));
+                    if consecutive_parse_failures >= MAX_CONSECUTIVE_PARSE_FAILURES {
+                        return Err(parse_err);
+                    }
+                    last_feedback = format!(
+                        "- Previous response was truncated or invalid JSON ({parse_err}). Respond with one concise, complete JSON object."
+                    );
+                    prev_turn_was_passive = true;
+                    continue;
+                }
+            };
             if !turn.status.is_empty() {
                 Self::send_status(incoming, &turn.status).await;
             }
@@ -984,6 +1928,7 @@ impl AgentDriver {
             // then enforce AgentMode (Drive / Guide / DryRun) + safety guardrails.
             let mut raw_commands: Vec<Value> = Vec::new();
             let mut resolution_notes: Vec<String> = Vec::new();
+            let mut clean_grounder_b64: Option<String> = None;
 
             for action in &turn.actions {
                 match action {
@@ -1000,6 +1945,10 @@ impl AgentDriver {
                             }
                             Ok(None) => {}
                             Err(err_msg) => {
+                                record_goal_lesson(
+                                    goal_stats,
+                                    format!("UIA 控件 #{index} 定位失败，需刷新界面元素或改用视觉定位"),
+                                );
                                 resolution_notes.push(format!("- {err_msg}"));
                             }
                         }
@@ -1023,39 +1972,72 @@ impl AgentDriver {
                                 &format!("{step_tag} 定位器正在查找「{target}」…"),
                             )
                             .await;
+                            // Always pass the privacy-masked clean JPEG (no coordinate grid, no click/drag markers) to Grounder.
+                            if clean_grounder_b64.is_none() {
+                                clean_grounder_b64 = Some(BASE64.encode(&clean_jpeg));
+                            }
+                            let g_b64 = clean_grounder_b64.as_deref().expect("populated above");
                             match grounder
-                                .locate_target(
-                                    &b64,
+                                .locate_target_with_usage(
+                                    g_b64,
                                     prepared.sent_width,
                                     prepared.sent_height,
                                     target,
                                 )
                                 .await
                             {
-                                Ok(Some((gx, gy))) => {
-                                    let px = (gx * prepared.scale_x)
-                                        .round()
-                                        .clamp(0.0, f64::from(self.screen.width.saturating_sub(1)))
-                                        as i64;
-                                    let py = (gy * prepared.scale_y)
-                                        .round()
-                                        .clamp(0.0, f64::from(self.screen.height.saturating_sub(1)))
-                                        as i64;
-                                    resolution_notes.push(format!(
-                                        "Grounder 定位「{target}」-> ({px}, {py})"
-                                    ));
-                                    raw_commands.push(json!({
-                                        "type": "computer.click",
-                                        "x": px,
-                                        "y": py,
-                                        "button": button,
-                                        "count": (*count).clamp(1, 3),
-                                    }));
-                                }
-                                Ok(None) => {
-                                    resolution_notes.push(format!(
-                                        "- 定位器未在当前截图中找到「{target}」，请改用像素坐标或调整描述重试"
-                                    ));
+                                Ok((found_opt, g_usage_opt)) => {
+                                    if let Some(g_usage) = g_usage_opt {
+                                        total_usage.add_assign(g_usage);
+                                        if let Some(g_cfg) = &self.llm_cfg.grounder
+                                            && !is_free_local_preset(&g_cfg.preset, &g_cfg.base_url)
+                                        {
+                                            total_cost_usd +=
+                                                g_usage.estimate_cost_usd(g_cfg.model.trim());
+                                        }
+                                        update_goal_stats(goal_stats, |s| {
+                                            s.input_tokens = total_usage.prompt_tokens;
+                                            s.output_tokens = total_usage.completion_tokens;
+                                            s.estimated_cost_usd = total_cost_usd;
+                                        });
+                                    }
+                                    match found_opt {
+                                        Some((gx, gy)) => {
+                                            let px = (gx * prepared.scale_x)
+                                                .round()
+                                                .clamp(
+                                                    0.0,
+                                                    f64::from(self.screen.width.saturating_sub(1)),
+                                                )
+                                                as i64;
+                                            let py = (gy * prepared.scale_y)
+                                                .round()
+                                                .clamp(
+                                                    0.0,
+                                                    f64::from(self.screen.height.saturating_sub(1)),
+                                                )
+                                                as i64;
+                                            resolution_notes.push(format!(
+                                                "Grounder 定位「{target}」-> ({px}, {py})"
+                                            ));
+                                            raw_commands.push(json!({
+                                                "type": "computer.click",
+                                                "x": px,
+                                                "y": py,
+                                                "button": button,
+                                                "count": (*count).clamp(1, 3),
+                                            }));
+                                        }
+                                        None => {
+                                            record_goal_lesson(
+                                                goal_stats,
+                                                format!("定位器未命中「{target}」，可改用像素坐标或调整控件描述"),
+                                            );
+                                            resolution_notes.push(format!(
+                                                "- 定位器未在当前截图中找到「{target}」，请改用像素坐标或调整描述重试"
+                                            ));
+                                        }
+                                    }
                                 }
                                 Err(err) => {
                                     let g_secret = self
@@ -1065,12 +2047,20 @@ impl AgentDriver {
                                         .and_then(|g| g.resolve_api_key());
                                     let clean =
                                         redact_secret(&format!("{err:#}"), g_secret.as_deref());
+                                    record_goal_lesson(
+                                        goal_stats,
+                                        format!("定位器调用失败（{target}），需回退像素坐标"),
+                                    );
                                     resolution_notes.push(format!(
                                         "- 定位器调用失败（{target}）：{clean}，请改用像素坐标重试"
                                     ));
                                 }
                             }
                         } else {
+                            record_goal_lesson(
+                                goal_stats,
+                                format!("UIA 未命中「{target}」且无 Grounder，需改用像素坐标"),
+                            );
                             resolution_notes.push(format!(
                                 "- 未在 UIA 清单中找到「{target}」，且未启用双模型定位器（Grounder），请改用像素坐标 click(x, y) 重试"
                             ));
@@ -1117,14 +2107,19 @@ impl AgentDriver {
                 });
                 if self.screen.ink && !already_has_ink_text && (turn.done || commands.is_empty()) {
                     commands.push(make_ink_text(48, 72, reply_text, "cyan", 22.0));
-                } else if !self.screen.ink
-                    && let Some(obs) = &self.observer
-                {
+                }
+                if let Some(obs) = &self.observer {
                     let _ = obs.send(SessionEvent::Reply(reply_text.to_owned()));
                 }
             }
 
             prev_turn_was_passive = !commands.iter().any(is_acting_command);
+            let turn_markers = markers_from_commands(&commands);
+            if !turn_markers.is_empty() {
+                last_markers = turn_markers;
+            } else if prev_turn_was_passive {
+                last_markers.clear();
+            }
 
             // 7. Dispatch batch to Session and wait for `computer.command.results`.
             if !commands.is_empty() {
@@ -1144,13 +2139,30 @@ impl AgentDriver {
                 let notice = "高危操作未获确认，当前任务已停止。";
                 self.emit_log(notice.to_owned());
                 Self::send_status(incoming, notice).await;
+                update_goal_stats(goal_stats, |s| {
+                    s.stopped_early = true;
+                    s.summary = notice.to_owned();
+                });
                 return Ok(());
             }
 
             if turn.done {
                 let done_summary = final_text.unwrap_or("Task completed");
-                self.emit_log(format!("Done in {step} step(s): {done_summary}"));
-                Self::send_status(incoming, done_summary).await;
+                let usage_tail = format_usage_summary(total_usage, total_cost_usd);
+                if usage_tail.is_empty() {
+                    self.emit_log(format!("Done in {step} step(s): {done_summary}"));
+                    Self::send_status(incoming, done_summary).await;
+                } else {
+                    self.emit_log(format!(
+                        "Done in {step} step(s) [{usage_tail}]: {done_summary}"
+                    ));
+                    Self::send_status(incoming, &format!("{done_summary} · {usage_tail}")).await;
+                }
+                if let Some(text) = final_text {
+                    let brief: String = text.chars().take(160).collect();
+                    record_goal_lesson(goal_stats, format!("完成要点：{brief}"));
+                }
+                update_goal_stats(goal_stats, |s| s.summary = done_summary.to_owned());
                 return Ok(());
             }
 
@@ -1165,6 +2177,7 @@ impl AgentDriver {
 enum GoalOutcome {
     Finished(Result<()>),
     EmergencyStop,
+    UserStopped,
     Preempted(String),
     ChannelClosed,
 }
@@ -1368,6 +2381,31 @@ pub(crate) fn prepare_turn_commands(
     apply_command_policy(raw_commands, &hint, screen, llm_cfg, step_index)
 }
 
+fn is_sensitive_foreground(snap: &win_uia::ForegroundUiSnapshot) -> bool {
+    snap.is_sensitive_app || crate::policy::is_extra_sensitive_process(&snap.process_name)
+}
+
+fn clamp_sensitive_rects(
+    raw: &[(i32, i32, i32, i32)],
+    screen_w: u32,
+    screen_h: u32,
+) -> Vec<(u32, u32, u32, u32)> {
+    if raw.is_empty() || screen_w == 0 || screen_h == 0 {
+        return Vec::new();
+    }
+    let max_w = i32::try_from(screen_w).unwrap_or(i32::MAX);
+    let max_h = i32::try_from(screen_h).unwrap_or(i32::MAX);
+    raw.iter()
+        .filter_map(|&(l, t, r, b)| {
+            let x1 = l.clamp(0, max_w) as u32;
+            let y1 = t.clamp(0, max_h) as u32;
+            let x2 = r.clamp(0, max_w) as u32;
+            let y2 = b.clamp(0, max_h) as u32;
+            (x2 > x1 && y2 > y1).then_some((x1, y1, x2, y2))
+        })
+        .collect()
+}
+
 fn scale_uia_snapshot(
     snap: &win_uia::ForegroundUiSnapshot,
     scale_x: f64,
@@ -1402,19 +2440,83 @@ fn scale_uia_snapshot(
             enabled: el.enabled,
         })
         .collect();
+    let sensitive_rects = snap
+        .sensitive_rects
+        .iter()
+        .map(|&(l, t, r, b)| {
+            (
+                (f64::from(l) / sx).floor() as i32,
+                (f64::from(t) / sy).floor() as i32,
+                (f64::from(r) / sx).ceil() as i32,
+                (f64::from(b) / sy).ceil() as i32,
+            )
+        })
+        .collect();
     win_uia::ForegroundUiSnapshot {
         window_title: snap.window_title.clone(),
         process_name: snap.process_name.clone(),
         elements,
+        sensitive_rects,
+        is_sensitive_app: snap.is_sensitive_app,
+    }
+}
+
+fn is_free_local_preset(preset: &str, base_url: &str) -> bool {
+    is_loopback_url(base_url)
+        && matches!(
+            preset.trim().to_ascii_lowercase().as_str(),
+            "ollama" | "lmstudio"
+        )
+}
+
+fn should_trip_stale_circuit(stale_acting_streak: u32) -> bool {
+    stale_acting_streak >= MAX_STALE_ACTING_STREAK
+}
+
+fn should_trip_budget_circuit(total_cost_usd: f64, max_budget_usd: Option<f64>) -> bool {
+    max_budget_usd
+        .is_some_and(|limit| limit.is_finite() && limit > 0.0 && total_cost_usd >= limit)
+}
+
+fn format_usage_summary(usage: LlmUsage, cost_usd: f64) -> String {
+    if usage.is_empty() {
+        return String::new();
+    }
+    if usage.cached_tokens > 0 {
+        format!(
+            "{} tok (in:{}/out:{}/cached:{}, ~${cost_usd:.4})",
+            usage.total_tokens(),
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.cached_tokens
+        )
+    } else {
+        format!(
+            "{} tok (in:{}/out:{}, ~${cost_usd:.4})",
+            usage.total_tokens(),
+            usage.prompt_tokens,
+            usage.completion_tokens
+        )
     }
 }
 
 fn trim_history(history: &mut Vec<LlmMessage>, max_messages: usize) {
-    if history.len() <= max_messages {
+    if max_messages == 0 {
+        history.clear();
         return;
     }
-    let drain_count = history.len() - max_messages;
-    history.drain(..drain_count);
+    if history.len() > max_messages {
+        let drain_count = history.len() - max_messages;
+        history.drain(..drain_count);
+    }
+    // Always discard leading non-user messages so step 7+ never sends an assistant turn
+    // at index 0 to Anthropic Messages or Gemini generateContent (HTTP 400).
+    while history
+        .first()
+        .is_some_and(|m| !m.role.trim().eq_ignore_ascii_case("user"))
+    {
+        history.remove(0);
+    }
 }
 
 #[cfg(test)]
@@ -1539,6 +2641,8 @@ mod tests {
                 center_y: 120,
                 enabled: true,
             }],
+            sensitive_rects: vec![(100, 200, 300, 260)],
+            is_sensitive_app: false,
         };
         let scaled = scale_uia_snapshot(&snap, 2.0, 2.0);
         assert_eq!(scaled.elements[0].x, 100);
@@ -1547,6 +2651,65 @@ mod tests {
         assert_eq!(scaled.elements[0].h, 20);
         assert_eq!(scaled.elements[0].center_x, 120);
         assert_eq!(scaled.elements[0].center_y, 60);
+        assert_eq!(scaled.sensitive_rects, vec![(50, 100, 150, 130)]);
+        assert!(!scaled.is_sensitive_app);
+    }
+
+    #[test]
+    fn clamp_sensitive_rects_handles_negative_overflow_and_inverted_bounds() {
+        let raw = vec![
+            (-40, -10, 120, 80),     // 部分超出左上边界 -> clamp 到 (0, 0, 120, 80)
+            (1000, 600, 1500, 900),  // 部分超出右下边界 -> clamp 到 (1000, 600, 1280, 720)
+            (-100, -50, -10, -5),    // 完全在屏幕外（负值）-> 丢弃
+            (300, 300, 300, 400),    // 零宽 -> 丢弃
+            (400, 400, 350, 450),    // 倒置 -> 丢弃
+            (1300, 100, 1400, 200),  // 完全在右侧屏幕外 -> 丢弃
+        ];
+        let clamped = clamp_sensitive_rects(&raw, 1280, 720);
+        assert_eq!(clamped, vec![(0, 0, 120, 80), (1000, 600, 1280, 720)]);
+    }
+
+    #[test]
+    fn build_task_record_captures_stats_and_persists_to_temp_history() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("history.jsonl");
+        let cfg = LlmConfig {
+            model: "gpt-4o".into(),
+            agent_mode: AgentMode::Drive,
+            ..LlmConfig::default()
+        };
+        let stats = GoalStats {
+            steps: 3,
+            input_tokens: 1500,
+            output_tokens: 320,
+            estimated_cost_usd: 0.00695,
+            summary: "点击确认按钮成功".into(),
+            stopped_early: false,
+            ..GoalStats::default()
+        };
+        let rec = build_task_record(
+            "点击确认按钮",
+            &cfg,
+            TaskOutcome::Completed,
+            &stats,
+            2450,
+            None,
+            "任务已完成",
+        );
+        crate::history::record_task_to_path(&path, rec);
+
+        let loaded = crate::history::load_recent_from_path(&path, 5);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].goal, "点击确认按钮");
+        assert_eq!(loaded[0].model, "gpt-4o");
+        assert_eq!(loaded[0].mode, "Drive");
+        assert_eq!(loaded[0].outcome, TaskOutcome::Completed);
+        assert_eq!(loaded[0].steps, 3);
+        assert_eq!(loaded[0].input_tokens, 1500);
+        assert_eq!(loaded[0].output_tokens, 320);
+        assert_eq!(loaded[0].duration_ms, 2450);
+        assert_eq!(loaded[0].summary, "点击确认按钮成功");
+        Ok(())
     }
 
     #[tokio::test]
@@ -1789,6 +2952,514 @@ mod tests {
         assert_eq!(planner_calls.load(Ordering::SeqCst), 1);
         assert_eq!(grounder_calls.load(Ordering::SeqCst), 1);
         server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn trim_history_always_starts_with_user_across_step_7_rollover() {
+        let mut history = Vec::new();
+        for step in 1..=15 {
+            history.push(LlmMessage {
+                role: "user".into(),
+                text: format!("step {step} user"),
+                image_jpeg_b64: None,
+            });
+            trim_history(&mut history, MAX_HISTORY_MESSAGES);
+            assert!(!history.is_empty(), "step {step} emptied history");
+            assert!(
+                history.len() <= MAX_HISTORY_MESSAGES,
+                "step {step} exceeded max: {}",
+                history.len()
+            );
+            assert_eq!(
+                history[0].role, "user",
+                "step {step} left leading non-user role: {:?}",
+                history[0].role
+            );
+            history.push(LlmMessage {
+                role: "assistant".into(),
+                text: format!("step {step} assistant"),
+                image_jpeg_b64: None,
+            });
+        }
+    }
+
+    #[test]
+    fn stale_and_budget_circuit_breakers_trip_at_thresholds() {
+        assert!(!should_trip_stale_circuit(0));
+        assert!(!should_trip_stale_circuit(4));
+        assert!(should_trip_stale_circuit(5));
+        assert!(should_trip_stale_circuit(6));
+
+        assert!(!should_trip_budget_circuit(10.0, None));
+        assert!(!should_trip_budget_circuit(0.49, Some(0.50)));
+        assert!(should_trip_budget_circuit(0.50, Some(0.50)));
+        assert!(should_trip_budget_circuit(0.51, Some(0.50)));
+
+        let usage = LlmUsage {
+            prompt_tokens: 1000,
+            completion_tokens: 200,
+            cached_tokens: 400,
+        };
+        let summary = format_usage_summary(usage, 0.0123);
+        assert!(summary.contains("1200 tok"), "{summary}");
+        assert!(summary.contains("cached:400"), "{summary}");
+        assert!(summary.contains("$0.0123"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn sandbox_budget_circuit_breaker_stops_after_spending_limit() -> Result<()> {
+        use axum::{Router, extract::State, routing::post};
+        use clap::Parser;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(|State(calls): State<Arc<AtomicUsize>>| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let content = json!({
+                        "thought": "keep working",
+                        "status": "Step working",
+                        "actions": [{"type": "wait", "ms": 50}],
+                        "done": false
+                    })
+                    .to_string();
+                    axum::Json(json!({
+                        "choices": [{"message": {"content": content}}],
+                        // Huge token count on gpt-4o (~$0.25+ in a single turn) to trip $0.01 cap.
+                        "usage": {
+                            "prompt_tokens": 50_000,
+                            "completion_tokens": 20_000
+                        }
+                    }))
+                }),
+            )
+            .with_state(calls.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut opts = Options::parse_from([
+            "landdive",
+            "--mode",
+            "sandbox",
+            "--prompt",
+            "Keep running",
+            "--timeout",
+            "15",
+        ]);
+        let llm = LlmConfig {
+            preset: "openai".into(),
+            base_url: format!("http://{addr}/v1"),
+            model: "gpt-4o".into(),
+            api_key: concat!("mock-", "budget-key").into(),
+            max_steps: 10,
+            step_delay_ms: 10,
+            max_budget_usd: Some(0.01),
+            ..LlmConfig::default()
+        };
+        opts.with_llm_config(llm, crate::llm::SttConfig::default());
+
+        let backend = Backend::open(&opts).await?;
+        run(&opts, backend, Trace::default()).await?;
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "budget circuit breaker must stop after turn 1 exceeded max_budget_usd"
+        );
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grounder_receives_clean_jpeg_without_grid_when_coordinate_grid_enabled() -> Result<()> {
+        use axum::{Router, extract::State, routing::post};
+        use clap::Parser;
+
+        #[derive(Default)]
+        struct RecordedImages {
+            planner_b64: Option<String>,
+            grounder_b64: Option<String>,
+        }
+        let images = Arc::new(tokio::sync::Mutex::new(RecordedImages::default()));
+
+        fn extract_b64(body: &Value) -> Option<String> {
+            body["messages"]
+                .as_array()?
+                .iter()
+                .rev()
+                .find_map(|m| m["content"].as_array())?
+                .iter()
+                .find_map(|p| p["image_url"]["url"].as_str())
+                .and_then(|u| u.strip_prefix("data:image/jpeg;base64,"))
+                .map(ToOwned::to_owned)
+        }
+
+        let app = Router::new()
+            .route(
+                "/planner/chat/completions",
+                post(
+                    |State(st): State<Arc<tokio::sync::Mutex<RecordedImages>>>,
+                     body: axum::Json<Value>| async move {
+                        st.lock().await.planner_b64 = extract_b64(&body.0);
+                        let content = json!({
+                            "thought": "locate target via grounder",
+                            "status": "Locating button",
+                            "actions": [{"type": "point", "target": "确认按钮"}],
+                            "done": true,
+                            "summary": "Located"
+                        })
+                        .to_string();
+                        axum::Json(json!({
+                            "choices": [{"message": {"content": content}}]
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/grounder/chat/completions",
+                post(
+                    |State(st): State<Arc<tokio::sync::Mutex<RecordedImages>>>,
+                     body: axum::Json<Value>| async move {
+                        st.lock().await.grounder_b64 = extract_b64(&body.0);
+                        axum::Json(json!({
+                            "choices": [{"message": {"content": r#"{"found":true,"x":310,"y":360}"#}}]
+                        }))
+                    },
+                ),
+            )
+            .with_state(images.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut opts = Options::parse_from([
+            "landdive",
+            "--mode",
+            "sandbox",
+            "--prompt",
+            "点击确认按钮",
+            "--timeout",
+            "15",
+        ]);
+        let llm = LlmConfig {
+            base_url: format!("http://{addr}/planner"),
+            model: "mock-planner".into(),
+            api_key: concat!("mock-", "planner").into(),
+            coordinate_grid: true,
+            max_steps: 2,
+            step_delay_ms: 10,
+            grounder: Some(crate::llm::GrounderConfig {
+                enabled: true,
+                provider: crate::llm::LlmProviderKind::OpenAiCompatible,
+                preset: "custom".into(),
+                base_url: format!("http://{addr}/grounder"),
+                model: "mock-grounder".into(),
+                api_key: String::new(),
+                api_key_env: String::new(),
+            }),
+            ..LlmConfig::default()
+        };
+        opts.with_llm_config(llm, crate::llm::SttConfig::default());
+
+        let backend = Backend::open(&opts).await?;
+        run(&opts, backend, Trace::default()).await?;
+
+        let rec = images.lock().await;
+        let planner_img = rec.planner_b64.as_deref().expect("planner received image");
+        let grounder_img = rec.grounder_b64.as_deref().expect("grounder received image");
+        assert_ne!(
+            planner_img, grounder_img,
+            "grounder must receive a clean JPEG without the coordinate grid drawn for planner"
+        );
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn controlled_session_emits_reply_even_when_screen_ink_is_enabled() -> Result<()> {
+        use axum::{Router, routing::post};
+        use clap::Parser;
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let content = json!({
+                    "thought": "answer user",
+                    "status": "Done",
+                    "reply": "已完成并在聊天栏展示回复",
+                    "actions": [],
+                    "done": true,
+                    "summary": "已完成并在聊天栏展示回复"
+                })
+                .to_string();
+                axum::Json(json!({
+                    "choices": [{"message": {"content": content}}]
+                }))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut opts = Options::parse_from([
+            "landdive",
+            "--mode",
+            "sandbox",
+            "--prompt",
+            "汇报当前页面状态",
+            "--timeout",
+            "15",
+        ]);
+        let llm = LlmConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: "mock-vl".into(),
+            api_key: concat!("mock-", "ink-reply").into(),
+            max_steps: 3,
+            step_delay_ms: 10,
+            ..LlmConfig::default()
+        };
+        opts.with_llm_config(llm, crate::llm::SttConfig::default());
+
+        let mut backend = Backend::open(&opts).await?;
+        backend.screen.ink = true;
+
+        let (_ctrl_tx, ctrl_rx) = mpsc::channel(8);
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let cancel_handle = cancel.clone();
+
+        let session_task = tokio::spawn(async move {
+            run_controlled(&opts, backend, Trace::default(), ctrl_rx, obs_tx, cancel_handle).await
+        });
+
+        let mut saw_reply = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_secs(2), obs_rx.recv()).await {
+                Ok(Some(SessionEvent::Reply(text))) => {
+                    saw_reply = Some(text);
+                    cancel.cancel();
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => break,
+            }
+        }
+        cancel.cancel();
+        let _ = session_task.await?;
+        server.abort();
+
+        assert_eq!(saw_reply.as_deref(), Some("已完成并在聊天栏展示回复"));
+        Ok(())
+    }
+
+    #[test]
+    fn sensitive_foreground_respects_builtin_flag_and_enterprise_extra_processes() {
+        let normal = win_uia::ForegroundUiSnapshot {
+            window_title: "Notepad".into(),
+            process_name: "notepad.exe".into(),
+            elements: Vec::new(),
+            sensitive_rects: Vec::new(),
+            is_sensitive_app: false,
+        };
+        assert!(!is_sensitive_foreground(&normal));
+
+        let builtin_sensitive = win_uia::ForegroundUiSnapshot {
+            is_sensitive_app: true,
+            ..normal.clone()
+        };
+        assert!(is_sensitive_foreground(&builtin_sensitive));
+
+        let policy = crate::policy::EnterprisePolicy {
+            extra_sensitive_processes: vec!["corp-vault.exe".into()],
+            ..Default::default()
+        };
+        assert!(policy.is_extra_sensitive_process("CORP-VAULT.EXE"));
+        assert!(!policy.is_extra_sensitive_process("notepad.exe"));
+    }
+
+    #[test]
+    fn goal_memory_assembly_collects_lessons_and_skips_disabled_or_privacy_paused() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(crate::task_memory::MEMORY_FILE_NAME);
+        let cfg = LlmConfig {
+            model: "gpt-4o".into(),
+            agent_mode: AgentMode::Drive,
+            ..LlmConfig::default()
+        };
+
+        let stats = Arc::new(Mutex::new(GoalStats {
+            steps: 4,
+            summary: "已将微信群报销单整理到 Excel".into(),
+            ..GoalStats::default()
+        }));
+        record_observed_app(&stats, "WeChat.exe");
+        record_observed_app(&stats, "wechat.exe");
+        record_observed_app(&stats, "1Password.exe");
+        record_observed_app(&stats, "EXCEL.EXE");
+        record_goal_lesson(&stats, "先按 Ctrl+S 避免弹窗阻塞");
+        record_goal_lesson(&stats, "先按 ctrl+s 避免弹窗阻塞");
+        record_goal_lesson(&stats, "优先使用 UIA 控件直点");
+        record_goal_lesson(&stats, "教训3");
+        record_goal_lesson(&stats, "教训4");
+        record_goal_lesson(&stats, "教训5超出上限应丢弃");
+
+        let snap = stats.lock().unwrap().clone();
+        assert_eq!(snap.observed_apps, vec!["WeChat.exe", "EXCEL.EXE"]);
+        assert_eq!(snap.lessons.len(), MAX_GOAL_MEMORY_LESSONS);
+
+        assert!(!record_goal_memory_to_path(
+            &path,
+            false,
+            "整理微信报销表格",
+            &cfg,
+            TaskOutcome::Completed,
+            &snap,
+            None,
+            "任务已完成",
+        )?);
+        assert!(!path.exists());
+
+        let paused = GoalStats {
+            privacy_paused: true,
+            ..snap.clone()
+        };
+        assert!(!record_goal_memory_to_path(
+            &path,
+            true,
+            "整理微信报销表格",
+            &cfg,
+            TaskOutcome::Stopped,
+            &paused,
+            Some(SENSITIVE_APP_PAUSE_NOTICE),
+            SENSITIVE_APP_PAUSE_NOTICE,
+        )?);
+        assert!(!path.exists());
+
+        assert!(record_goal_memory_to_path(
+            &path,
+            true,
+            "整理微信报销表格到 Excel",
+            &cfg,
+            TaskOutcome::Completed,
+            &snap,
+            None,
+            "任务已完成",
+        )?);
+        let recalled = crate::task_memory::recall_for_goal_from_path(
+            &path,
+            "微信报销 Excel",
+            crate::task_memory::DEFAULT_MAX_INJECT_ENTRIES,
+            crate::task_memory::DEFAULT_MAX_INJECT_CHARS,
+        )
+        .expect("recalled memory block expected");
+        let effective = compose_effective_context("用户偏好中文", "补充说明", Some(&recalled));
+        assert!(effective.contains("用户偏好中文\n\n补充说明\n\n"));
+        assert!(effective.contains("CROSS-SESSION TASK MEMORY"));
+        assert!(effective.contains("先按 Ctrl+S 避免弹窗阻塞"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acquire_fresh_frame_rejects_stale_buffer_waits_for_fresh_push_and_notifies_stall()
+    -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Case 1: Stale frame in buffer must be rejected until a fresh frame is pushed.
+        let buf = Arc::new(LiveFrameBuffer::new());
+        let old_seq = buf.push(VideoFrame::jpeg(vec![0xFF, 0xD8, 0x01, 0xD9]));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let pusher = buf.clone();
+        let push_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            pusher.push(VideoFrame::jpeg(vec![0xFF, 0xD8, 0x02, 0xD9]))
+        });
+
+        let stall_hits = Arc::new(AtomicUsize::new(0));
+        let stall_hits_clone = stall_hits.clone();
+        let (seq_opt, _frame) = acquire_fresh_frame_with(
+            &buf,
+            Duration::from_millis(10),
+            Duration::from_millis(120),
+            Duration::from_millis(300),
+            || async { anyhow::bail!("fallback should not run when stream recovers promptly") },
+            move |_| {
+                let hits = stall_hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        )
+        .await?;
+        let new_seq = push_task.await?;
+        assert_eq!(seq_opt, Some(new_seq));
+        assert_ne!(seq_opt, Some(old_seq));
+        assert_eq!(stall_hits.load(Ordering::SeqCst), 0);
+
+        // Case 2: Persistent stale buffer notifies stall and recovers via fallback capture retries.
+        let stale_buf = LiveFrameBuffer::new();
+        stale_buf.push(VideoFrame::jpeg(vec![0xFF, 0xD8, 0x03, 0xD9]));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let fallback_attempts = Arc::new(AtomicUsize::new(0));
+        let fallback_attempts_clone = fallback_attempts.clone();
+        let stall_notified = Arc::new(AtomicUsize::new(0));
+        let stall_notified_clone = stall_notified.clone();
+
+        let (seq_opt, _frame) = acquire_fresh_frame_with(
+            &stale_buf,
+            Duration::from_millis(5),
+            Duration::from_millis(15),
+            Duration::from_millis(600),
+            move || {
+                let attempts = fallback_attempts_clone.clone();
+                async move {
+                    let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n < 2 {
+                        anyhow::bail!("transient capture error #{n}");
+                    }
+                    Ok(VideoFrame::jpeg(vec![0xFF, 0xD8, 0x04, 0xD9]))
+                }
+            },
+            move |age| {
+                let notified = stall_notified_clone.clone();
+                async move {
+                    assert!(age.is_some());
+                    notified.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        )
+        .await?;
+        assert_eq!(seq_opt, None);
+        assert_eq!(fallback_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(stall_notified.load(Ordering::SeqCst), 1);
+
+        // Case 3: Never returns stale frame when both stream and fallback remain failed past budget.
+        let err = acquire_fresh_frame_with(
+            &stale_buf,
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+            || async { anyhow::bail!("capture still stalled") },
+            |_| async {},
+        )
+        .await
+        .expect_err("stale buffer must fail after stall budget rather than returning stale frame");
+        assert!(err.to_string().contains("Timed out waiting"));
         Ok(())
     }
 }

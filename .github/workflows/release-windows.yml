@@ -1,0 +1,260 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional tag override for dry-run packaging (e.g. v0.14.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
+  NO_PROXY: 127.0.0.1,localhost
+
+jobs:
+  release-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and validate Cargo.toml version
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          $tag = if ($env:EVENT_NAME -eq "workflow_dispatch" -and -not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $env:INPUT_TAG.Trim()
+          } else {
+            $env:REF_NAME.Trim()
+          }
+          if (-not $tag.StartsWith("v")) {
+            throw "Release tag must start with 'v', got: $tag"
+          }
+          $version = $tag.Substring(1)
+          $cargoToml = Get-Content -Raw -Path Cargo.toml
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not parse package version from Cargo.toml"
+          }
+          $cargoVersion = $Matches[1]
+          if ($version -ne $cargoVersion) {
+            throw "Tag version ($version) does not match Cargo.toml version ($cargoVersion)"
+          }
+          $numericVersion = ($version -split '-')[0] + ".0"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "numeric_version=$numericVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release tag=$tag version=$version numeric_version=$numericVersion"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run contract, property, and unit tests
+        shell: pwsh
+        run: |
+          cargo test --lib
+          cargo test --bin landdive
+          cargo test --test governance_contracts
+          cargo test --test property_invariants
+
+      - name: Run Clippy static checks
+        shell: pwsh
+        run: cargo clippy --bin landdive --lib --tests -- -D warnings
+
+      - name: Build slim Windows Release binary
+        shell: pwsh
+        run: |
+          cargo build --release --bin landdive
+          $exe = Get-Item "target\release\landdive.exe"
+          Write-Host ("Built landdive.exe: {0:N0} bytes ({1:N2} MiB)" -f $exe.Length, ($exe.Length / 1MB))
+          .\target\release\landdive.exe --version
+
+      - name: Optional Authenticode signing for landdive.exe (PFX SignTool)
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSPHRASE: ${{ secrets.WINDOWS_CERT_PASSPHRASE }}
+          TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSPHRASE)) {
+            Write-Host "PFX signing secrets not configured; skipping PFX SignTool step for landdive.exe."
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "landdive-codesign.pfx"
+          [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+          try {
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) { throw "signtool.exe not found on runner" }
+            & $signtool.FullName sign /fd SHA256 /tr $env:TIMESTAMP_URL /td SHA256 /f $pfxPath /p $env:WINDOWS_CERT_PASSPHRASE "target\release\landdive.exe"
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for landdive.exe" }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $pfxPath
+          }
+
+      - name: Optional Authenticode signing for landdive.exe (Azure Trusted Signing)
+        if: ${{ vars.AZURE_SIGNING_ENDPOINT != '' && vars.AZURE_SIGNING_ACCOUNT != '' && vars.AZURE_SIGNING_CERT_PROFILE != '' }}
+        uses: azure/trusted-signing-action@v0.5.10
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_CERT_PROFILE }}
+          files-folder: target\release
+          files-folder-filter: landdive.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Compile Inno Setup Windows installer
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          NUMERIC_VERSION: ${{ steps.meta.outputs.numeric_version }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $candidates = @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "Inno Setup 6 (ISCC.exe) not found on runner" }
+          & $iscc `
+            "/DAppVersion=$env:VERSION" `
+            "/DNumericVersion=$env:NUMERIC_VERSION" `
+            "/DBinDir=..\..\target\release" `
+            "/DOutputDir=..\..\dist" `
+            "packaging\windows\landdive.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
+
+      - name: Optional Authenticode signing for Windows installer (PFX SignTool)
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSPHRASE: ${{ secrets.WINDOWS_CERT_PASSPHRASE }}
+          TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSPHRASE)) {
+            Write-Host "PFX signing secrets not configured; skipping PFX SignTool step for installer."
+            exit 0
+          }
+          $installer = "dist\Landdive-$env:VERSION-x86_64-setup.exe"
+          $pfxPath = Join-Path $env:RUNNER_TEMP "landdive-codesign.pfx"
+          [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+          try {
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) { throw "signtool.exe not found on runner" }
+            & $signtool.FullName sign /fd SHA256 /tr $env:TIMESTAMP_URL /td SHA256 /f $pfxPath /p $env:WINDOWS_CERT_PASSPHRASE $installer
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for $installer" }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $pfxPath
+          }
+
+      - name: Optional Authenticode signing for Windows installer (Azure Trusted Signing)
+        if: ${{ vars.AZURE_SIGNING_ENDPOINT != '' && vars.AZURE_SIGNING_ACCOUNT != '' && vars.AZURE_SIGNING_CERT_PROFILE != '' }}
+        uses: azure/trusted-signing-action@v0.5.10
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_CERT_PROFILE }}
+          files-folder: dist
+          files-folder-filter: Landdive-*-x86_64-setup.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Build portable Windows zip archive
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "landdive-portable-$env:TAG"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stage
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\release\landdive.exe" $stage
+          Copy-Item "LICENSE" $stage
+          Copy-Item "THIRD_PARTY_NOTICES.txt" $stage
+          Copy-Item "README.md" $stage
+          $zipPath = "dist\Landdive-$env:TAG-windows-x86_64.zip"
+          Remove-Item -Force -ErrorAction SilentlyContinue $zipPath
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+
+      - name: Generate SHA256SUMS and package manager manifests
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $setupName = "Landdive-$env:VERSION-x86_64-setup.exe"
+          $zipName = "Landdive-$env:TAG-windows-x86_64.zip"
+          $setupHash = (Get-FileHash -Algorithm SHA256 "dist\$setupName").Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Algorithm SHA256 "dist\$zipName").Hash.ToLowerInvariant()
+
+          $sums = "$setupHash  $setupName`n$zipHash  $zipName`n"
+          [System.IO.File]::WriteAllText((Resolve-Path "dist").Path + "\SHA256SUMS", $sums, [System.Text.UTF8Encoding]::new($false))
+          Write-Host "Generated dist\SHA256SUMS:`n$sums"
+
+          python packaging\windows\render-manifests.py `
+            --tag $env:TAG `
+            --zip-sha256 $zipHash `
+            --installer-sha256 $setupHash `
+            --scoop-out dist\manifests\scoop\landdive.json `
+            --winget-dir dist\manifests\winget
+
+      - name: Optional detached minisign signature for SHA256SUMS
+        shell: pwsh
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSPHRASE: ${{ secrets.MINISIGN_PASSPHRASE }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:MINISIGN_SECRET_KEY) -or [string]::IsNullOrWhiteSpace($env:MINISIGN_PASSPHRASE)) {
+            Write-Host "Minisign signing secrets not configured; skipping optional SHA256SUMS.minisig."
+            exit 0
+          }
+          $minisign = Get-Command minisign -ErrorAction SilentlyContinue
+          if (-not $minisign) {
+            Write-Host "::warning::MINISIGN_SECRET_KEY is configured but minisign binary is not installed; skipping SHA256SUMS.minisig."
+            exit 0
+          }
+          $keyPath = Join-Path $env:RUNNER_TEMP "landdive-minisign.key"
+          [System.IO.File]::WriteAllText($keyPath, $env:MINISIGN_SECRET_KEY, [System.Text.UTF8Encoding]::new($false))
+          try {
+            $env:MINISIGN_PASSPHRASE | & minisign -S -s $keyPath -m dist\SHA256SUMS -x dist\SHA256SUMS.minisig
+            if ($LASTEXITCODE -ne 0) { throw "minisign failed" }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $keyPath
+          }
+
+      - name: Create GitHub Release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Landdive ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          fail_on_unmatched_files: false
+          files: |
+            dist/Landdive-${{ steps.meta.outputs.version }}-x86_64-setup.exe
+            dist/Landdive-${{ steps.meta.outputs.tag }}-windows-x86_64.zip
+            dist/SHA256SUMS
+            dist/SHA256SUMS.minisig

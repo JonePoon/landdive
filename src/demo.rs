@@ -261,20 +261,21 @@ pub fn script(screen: Screen) -> Vec<DemoStep> {
     ]
 }
 
-/// Open a click-through overlay or an offline sandbox. Report X11 startup
-/// failures so a broken or unsafe overlay cannot pass a desktop test.
+/// Report desktop preview failures instead of passing an invisible sandbox
+/// preview when a requested Windows or X11 overlay cannot open.
 pub async fn open_preview_renderer(opts: &Options) -> Result<(Renderer, Screen, bool)> {
-    if opts.overlay() && opts.mode != Mode::Android {
+    if opts.overlay() && !opts.mode.is_mobile() {
         #[cfg(windows)]
         {
             let mut win_opts = opts.clone();
             win_opts.mode = Mode::Windows;
+            win_opts.demo = true;
             win_opts.set_overlay(true);
-            if let Ok(backend) = Backend::open(&win_opts).await
-                && let Some(renderer) = backend.renderer
-            {
-                return Ok((renderer, backend.screen, true));
-            }
+            let backend = Backend::open(&win_opts).await?;
+            let renderer = backend
+                .renderer
+                .ok_or_else(|| anyhow::anyhow!("Windows overlay unavailable"))?;
+            return Ok((renderer, backend.screen, true));
         }
         #[cfg(not(windows))]
         if env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
@@ -377,6 +378,21 @@ mod tests {
 
     fn non_zero_count(pixels: &[u32]) -> usize {
         pixels.iter().filter(|&&p| p != 0).count()
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_preview_does_not_hide_invalid_display_errors_in_the_sandbox() {
+        use clap::Parser;
+        let opts = Options::parse_from([
+            "freefall",
+            "--mode",
+            "windows",
+            "--demo",
+            "--monitors",
+            "missing-display-48052",
+        ]);
+        assert!(open_preview_renderer(&opts).await.is_err());
     }
 
     #[test]

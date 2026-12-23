@@ -287,6 +287,127 @@ fn one_ink_canvas_clips_gaps_crosses_seams_and_keeps_labels_visible() -> Result<
 }
 
 #[test]
+fn diagram_labels_stay_in_their_boxes_while_replies_float() -> Result<()> {
+    let layout = Layout::resolve(&fixture(), &Monitors::All)?;
+    let mut ink = Ink::new(layout.screen.width, layout.screen.height);
+    // Video pixels on the portrait output. Draw all four boxes and an arrow
+    // before sending any text, so the last stroke isn't the label's target.
+    let nodes = [
+        (40, 144, "Plan"),
+        (235, 144, "@label Build"),
+        (235, 244, "Test\nchanges"),
+        (40, 244, "Review"),
+    ];
+    for (x, y, _) in nodes {
+        ink.apply(&json!({"type":"computer.ink","tool":"pen","size":4,
+            "points":[[x,y],"+114,+0","+0,+45","-114,+0","+0,-45"]}))?;
+    }
+    ink.apply(&json!({"type":"computer.ink","tool":"pen2",
+        "points":["173,166","219,166","209,158","219,166","209,174"]}))?;
+    let caption = |x, y, text: &str| {
+        json!({"type":"computer.ink","tool":"text1",
+        "color":"white","points":[[x,y]],"text":text})
+    };
+    for (x, y, text) in nodes {
+        assert_eq!(ink.caption(&caption(x + 12, y + 10, text), &layout)?, None);
+    }
+    for (x, y) in [(190, 166), (600, 170)] {
+        assert_eq!(ink.caption(&caption(x, y, "Done"), &layout)?, Some("Done"));
+    }
+    let image = layout.paint(&ink)?;
+    for (x, y, text) in nodes {
+        let (cx, cy) = layout.position(Cursor {
+            x: x + 57,
+            y: y + 22,
+        })?;
+        // Count bright glyph pixels inside the box, away from the outline.
+        let white = (cy - 30..cy + 30)
+            .flat_map(|row| (cx - 90..cx + 90).map(move |col| (col, row)))
+            .filter(|&(col, row)| image.pixel(col as u32, row as u32).unwrap().red() > 150)
+            .count();
+        assert!(white > 10, "No readable text in {text}");
+    }
+    ink.apply(&json!({"type":"annotations.clear"}))?;
+    assert!(ink.is_empty());
+    assert_eq!(
+        ink.caption(&caption(52, 154, "Done"), &layout)?,
+        Some("Done")
+    );
+    Ok(())
+}
+
+#[test]
+fn only_compact_text_inside_intact_boxes_becomes_ink() -> Result<()> {
+    let layout = Layout::resolve(&[output(1, "test", 0, 0, 1280, 720)], &Monitors::All)?;
+    let mut ink = Ink::new(layout.screen.width, layout.screen.height);
+    ink.apply(
+        &json!({"type":"pen","size":4,"points":["80,80","260,80","260,125","80,125","80,80"]}),
+    )?;
+    let long = "This is a conversation, not a label. ".repeat(8);
+    let reply = json!({"type":"text1","points":["100,95"],"text":long});
+    assert_eq!(ink.caption(&reply, &layout)?, Some(long.as_str()));
+    let label = json!({"type":"text1","points":["+5,+0"],"text":"Review"});
+    assert_eq!(ink.caption(&label, &layout)?, None);
+    // Erase the label and break the top edge. The old bounds should no
+    // longer capture a short reply at the same point, and erasing a diagram
+    // label must not report a cleared floating reply.
+    assert!(!ink.apply(&json!({"type":"eraser","size":105,"points":[[170,100]]}))?);
+    let image = layout.paint(&ink)?;
+    let interior_white = (85..120)
+        .flat_map(|row| (120..220).map(move |col| (col, row)))
+        .filter(|&(col, row)| image.pixel(col as u32, row as u32).unwrap().red() > 150)
+        .count();
+    assert_eq!(interior_white, 0, "Diagram label was not erased");
+    assert_eq!(ink.caption(&label, &layout)?, Some("Review"));
+    Ok(())
+}
+
+#[test]
+fn label_box_rejects_open_retraced_strokes_and_prefers_innermost_box() -> Result<()> {
+    let layout = Layout::resolve(&[output(1, "test", 0, 0, 1280, 720)], &Monitors::All)?;
+    let mut ink = Ink::new(layout.screen.width, layout.screen.height);
+    // Retraced L-shape and C-shape: every segment lies on the bounding box
+    // edges and start == end, but the stroke does not enclose the rectangle.
+    ink.apply(
+        &json!({"type":"pen","size":4,"points":["80,80","260,80","260,140","260,80","80,80"]}),
+    )?;
+    ink.apply(&json!({"type":"pen","size":4,
+        "points":["320,80","500,80","500,140","320,140","500,140","500,80","320,80"]}))?;
+    for (x, y) in [(170, 110), (410, 110)] {
+        let cmd = json!({"type":"text1","points":[[x,y]],"text":"Not a box"});
+        assert_eq!(ink.caption(&cmd, &layout)?, Some("Not a box"));
+    }
+
+    // Draw an inner box first, then an outer grouping frame around it.
+    // A label placed inside the inner box must center in the inner box,
+    // not jump to the center of the outer frame.
+    ink.apply(
+        &json!({"type":"pen","size":4,"points":["80,220","260,220","260,280","80,280","80,220"]}),
+    )?;
+    ink.apply(
+        &json!({"type":"pen","size":4,"points":["60,200","660,200","660,360","60,360","60,200"]}),
+    )?;
+    let inner_label = json!({"type":"text1","color":"white","points":[[120,245]],"text":"Plan\n"});
+    assert_eq!(ink.caption(&inner_label, &layout)?, None);
+    let image = layout.paint(&ink)?;
+    let count_white = |xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| {
+        ys.flat_map(|row| xs.clone().map(move |col| (col, row)))
+            .filter(|&(col, row)| image.pixel(col, row).unwrap().red() > 150)
+            .count()
+    };
+    assert!(
+        count_white(110..230, 230..270) > 10,
+        "Inner box should contain the centered label"
+    );
+    assert_eq!(
+        count_white(300..420, 260..300),
+        0,
+        "Outer frame center should remain empty"
+    );
+    Ok(())
+}
+
+#[test]
 fn replies_survive_missing_points_and_gaps_and_callouts_stay_on_one_screen() -> Result<()> {
     let layout = Layout::resolve(&fixture(), &Monitors::All)?;
     let mut ink = Ink::new(layout.screen.width, layout.screen.height);

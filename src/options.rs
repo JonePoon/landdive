@@ -1,5 +1,8 @@
 use std::env;
 #[cfg(unix)]
+use std::ffi::OsStr;
+use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -96,11 +99,16 @@ pub enum Mode {
     Linux,
     Windows,
     Android,
+    Ios,
 }
 
 impl Mode {
     pub fn is_desktop(self) -> bool {
         matches!(self, Self::Linux | Self::Windows)
+    }
+
+    pub fn is_mobile(self) -> bool {
+        matches!(self, Self::Android | Self::Ios)
     }
 }
 
@@ -197,6 +205,17 @@ pub enum Transport {
     Chrome,
 }
 
+/// Where Landdive's drawings and replies appear when controlling an iPhone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum IosView {
+    /// Draw over a live view of the phone in a window on this computer.
+    #[default]
+    Window,
+    /// Show written replies in the bar and terminal, without drawings.
+    Text,
+}
+
 /// Input transport for GNOME and KDE XDG Desktop Portal sessions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -231,13 +250,69 @@ pub struct Options {
     /// Sign in with ChatGPT (browser OAuth or device code) and verify credentials without starting a session.
     #[arg(long, conflicts_with_all = ["probe", "demo", "bar", "install_gnome_extension"])]
     pub login: bool,
+    /// Use a named Freefall sign-in for this run, or 'default' for the original account.
+    #[arg(long, value_name = "NAME")]
+    pub account: Option<String>,
+    /// Snapshot the selection before starting any session or wake listener.
+    #[arg(skip)]
+    pub accounts: crate::auth::Accounts,
+    /// Check GitHub Releases for a newer Freefall version without installing it.
+    #[arg(long, conflicts_with_all = ["probe", "login", "demo", "bar", "ui", "interactive", "print_context", "install_gnome_extension", "update"])]
+    pub check_update: bool,
+    /// Download, verify (SHA-256), and install the latest Freefall release.
+    #[arg(long, conflicts_with_all = ["probe", "login", "demo", "bar", "ui", "interactive", "print_context", "install_gnome_extension", "check_update"])]
+    pub update: bool,
+    /// Disable automatic background update checks in --bar (overrides config.toml).
+    #[arg(long)]
+    pub no_auto_update: bool,
+    /// Enable cross-session local task memory recall & recording (overrides config.toml; default: off).
+    #[arg(long, conflicts_with = "no_task_memory")]
+    task_memory: bool,
+    /// Disable cross-session local task memory (overrides config.toml).
+    #[arg(long, conflicts_with = "task_memory")]
+    no_task_memory: bool,
+    /// Delete all stored cross-session task memory records and exit without starting a session.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "probe",
+            "login",
+            "demo",
+            "bar",
+            "ui",
+            "interactive",
+            "print_context",
+            "install_gnome_extension",
+            "check_update",
+            "update",
+            "mcp",
+        ]
+    )]
+    pub reset_task_memory: bool,
     /// Install the optional GNOME Shell click-through overlay extension.
     #[arg(long, conflicts_with_all = ["probe", "login", "demo", "bar", "ui", "interactive", "print_context"])]
     pub install_gnome_extension: bool,
     /// Run an offline click-through ink overlay demo without an account.
     #[arg(long)]
     pub demo: bool,
-    /// Launch the native floating desktop control bar (Rust).
+    /// 以 MCP JSON-RPC 2.0 over stdio 服务器运行，供 Claude Code / Codex / Cursor 等外部 Agent 安全调用本机桌面能力。
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "probe",
+            "login",
+            "demo",
+            "bar",
+            "ui",
+            "interactive",
+            "print_context",
+            "install_gnome_extension",
+            "check_update",
+            "update",
+        ]
+    )]
+    pub mcp: bool,
+    /// Launch the native floating bar. Use --transport chrome for a text-only Chromium peer.
     #[arg(long)]
     pub bar: bool,
     /// Color scheme for --bar (defaults to config.toml or light).
@@ -311,6 +386,18 @@ pub struct Options {
     /// Capture target.
     #[arg(long, value_enum, default_value = "sandbox")]
     pub mode: Mode,
+    /// WebDriverAgent HTTP base URL for --mode ios (default: $LANDDIVE_IOS_WDA_URL / $FREEFALL_IOS_WDA_URL, ios_wda_url in config.toml, or http://127.0.0.1:8100).
+    #[arg(long, value_name = "URL")]
+    pub ios_wda_url: Option<String>,
+    /// Optional WebDriverAgent MJPEG stream URL for --mode ios (defaults to port 9100 when --ios-wda-url uses port 8100; pass "off" to force /screenshot).
+    #[arg(long, value_name = "URL")]
+    pub ios_mjpeg_url: Option<String>,
+    /// Where drawings and replies appear in --mode ios (default: window).
+    #[arg(long, value_enum, value_name = "VIEW")]
+    ios_view: Option<IosView>,
+    /// Internal: show phone frames from stdin.
+    #[arg(long, hide = true)]
+    pub mirror_window: bool,
     /// Initial instruction. Without options freefall runs a two-click sandbox task.
     #[arg(long)]
     prompt: Option<String>,
@@ -329,8 +416,8 @@ pub struct Options {
     /// Portal input transport on GNOME and KDE Wayland (default: auto).
     #[arg(long, value_enum, value_name = "TRANSPORT")]
     portal_input: Option<PortalInputMode>,
-    /// List active X11 connectors and exit without starting a session.
-    #[cfg(target_os = "linux")]
+    /// List active displays (X11 connectors on Linux, monitors on Windows) and exit without starting a session.
+    #[cfg(any(target_os = "linux", windows))]
     #[arg(long)]
     pub list_displays: bool,
     #[cfg(target_os = "linux")]
@@ -371,7 +458,7 @@ pub struct Options {
     #[arg(long, default_value = "")]
     pub steer_on_step2: String,
     /// Model reasoning effort (defaults to config.toml or low).
-    #[arg(long, value_parser = ["none", "xlow", "low", "medium", "high"])]
+    #[arg(long, value_parser = ["none", "xlow", "low", "medium", "high", "xhigh"])]
     reasoning_effort: Option<String>,
     /// Screen captures per second, up to 30 (defaults to config.toml or 10).
     #[arg(long)]
@@ -379,6 +466,9 @@ pub struct Options {
     /// Session limit in seconds. Defaults to 35, unlimited with --ui.
     #[arg(long, value_name = "SECONDS")]
     timeout: Option<f64>,
+    /// Disconnect after this many seconds of inactivity in --bar. Disabled by default.
+    #[arg(long, requires = "bar", value_name = "SECONDS", value_parser = clap::value_parser!(u32).range(1..))]
+    pub(crate) idle_timeout: Option<u32>,
     /// Loopback port for the browser peer. Zero selects an available port.
     #[arg(long, default_value_t = 0)]
     pub port: u16,
@@ -413,6 +503,12 @@ pub struct Options {
     /// Vision model for the planner (default: gpt-6.3-astra).
     #[arg(long, help_heading = "Advanced planning", value_name = "MODEL")]
     planner_model: Option<String>,
+    /// Reasoning effort for planner turns (default: low). Supported values depend on the model.
+    #[arg(long, help_heading = "Advanced planning", value_name = "EFFORT")]
+    planner_reasoning_effort: Option<String>,
+    /// Codex service tier for planner turns: `fast` for priority processing (more quota), or `default`.
+    #[arg(long, help_heading = "Advanced planning", value_name = "TIER")]
+    planner_service_tier: Option<String>,
     /// Seconds between routine planner reviews (5..=3600, default: 15).
     #[arg(long, help_heading = "Advanced planning", value_name = "SECONDS")]
     planner_interval: Option<u64>,
@@ -445,6 +541,12 @@ pub struct Options {
     /// Environment variable name holding the LLM API key.
     #[arg(long, help_heading = "LLM & Agent", value_name = "ENV")]
     llm_api_key_env: Option<String>,
+    /// Override LLM reasoning effort (none, xlow, low, medium, high, xhigh; empty uses model default).
+    #[arg(long, help_heading = "LLM & Agent", value_name = "EFFORT")]
+    llm_reasoning_effort: Option<String>,
+    /// Override LLM service tier (`default`, `fast` for priority, `priority`, or `flex`).
+    #[arg(long, help_heading = "LLM & Agent", value_name = "TIER")]
+    llm_service_tier: Option<String>,
     /// Desktop agent execution mode: drive, guide, or dry-run.
     #[arg(long, value_enum, help_heading = "LLM & Agent", value_name = "MODE")]
     agent_mode: Option<AgentMode>,
@@ -527,6 +629,16 @@ impl Options {
         config.enabled = self.planner_enabled();
         if let Some(model) = &self.planner_model {
             config.model.clone_from(model);
+        }
+        if let Some(effort) = &self.planner_reasoning_effort {
+            config.reasoning_effort.clone_from(effort);
+        }
+        if let Some(tier) = &self.planner_service_tier {
+            config.service_tier = if tier == "default" {
+                String::new()
+            } else {
+                tier.clone()
+            };
         }
         if let Some(interval) = self.planner_interval {
             config.interval_seconds = interval;
@@ -690,6 +802,57 @@ impl Options {
         self.session_hyprland_bindings = Some(enabled);
     }
 
+    pub fn ios_view(&self) -> IosView {
+        self.ios_view
+            .or(self.loaded_config.ios_view)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn ios_text_only(&self) -> bool {
+        self.mode == Mode::Ios && self.ios_view() == IosView::Text
+    }
+
+    /// Resolved WebDriverAgent base URL (`--ios-wda-url` > `LANDDIVE_IOS_WDA_URL` > `FREEFALL_IOS_WDA_URL` > `config.toml`).
+    pub fn ios_wda_url(&self) -> Option<String> {
+        let non_empty = |s: &str| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        self.ios_wda_url
+            .as_deref()
+            .and_then(non_empty)
+            .or_else(|| {
+                env::var("LANDDIVE_IOS_WDA_URL")
+                    .ok()
+                    .as_deref()
+                    .and_then(non_empty)
+            })
+            .or_else(|| {
+                env::var("FREEFALL_IOS_WDA_URL")
+                    .ok()
+                    .as_deref()
+                    .and_then(non_empty)
+            })
+            .or_else(|| self.loaded_config.ios_wda_url.as_deref().and_then(non_empty))
+    }
+
+    /// Resolved WebDriverAgent MJPEG stream URL (`--ios-mjpeg-url` > `config.toml`).
+    pub fn ios_mjpeg_url(&self) -> Option<String> {
+        let non_empty = |s: &str| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        self.ios_mjpeg_url
+            .as_deref()
+            .and_then(non_empty)
+            .or_else(|| {
+                self.loaded_config
+                    .ios_mjpeg_url
+                    .as_deref()
+                    .and_then(non_empty)
+            })
+    }
+
     pub fn portal_input(&self) -> PortalInputMode {
         self.portal_input
             .or(self.loaded_config.portal_input)
@@ -711,9 +874,13 @@ impl Options {
             || self.audio_input.is_some()
             || self.transport() == Transport::Chrome
             || self.demo
+            || self.mcp
             || self.probe
             || self.login
             || self.install_gnome_extension
+            || self.check_update
+            || self.update
+            || self.reset_task_memory
         {
             false
         } else {
@@ -758,6 +925,26 @@ impl Options {
 
     pub fn close_to_tray(&self) -> bool {
         self.loaded_config.close_to_tray.unwrap_or(false)
+    }
+
+    pub fn auto_update(&self) -> bool {
+        if self.no_auto_update || crate::update::env_disables_auto_update() {
+            false
+        } else {
+            self.loaded_config
+                .auto_update
+                .unwrap_or(crate::config::DEFAULT_AUTO_UPDATE)
+        }
+    }
+
+    /// Whether cross-session local task memory recall & recording is enabled
+    /// (`--no-task-memory` overrides `--task-memory` and `config.toml`; defaults to `false`).
+    pub fn task_memory_enabled(&self) -> bool {
+        if self.no_task_memory || self.demo || self.reset_task_memory {
+            false
+        } else {
+            self.task_memory || self.loaded_config.task_memory.unwrap_or(false)
+        }
     }
 
     pub fn reasoning_effort(&self) -> &str {
@@ -881,6 +1068,17 @@ impl Options {
         if let Some(diff) = self.frame_diff {
             cfg.frame_diff_threshold = diff;
         }
+        if let Some(effort) = &self.llm_reasoning_effort {
+            cfg.reasoning_effort = effort.trim().to_owned();
+        }
+        if let Some(tier) = &self.llm_service_tier {
+            let trimmed = tier.trim();
+            cfg.service_tier = if trimmed == "default" {
+                String::new()
+            } else {
+                trimmed.to_owned()
+            };
+        }
         cfg
     }
 
@@ -961,6 +1159,9 @@ impl Options {
             (self.hyprland_bindings, "--hyprland-bindings"),
             (self.no_hyprland_bindings, "--no-hyprland-bindings"),
             (self.portal_input.is_some(), "--portal-input"),
+            (self.ios_wda_url.is_some(), "--ios-wda-url"),
+            (self.ios_mjpeg_url.is_some(), "--ios-mjpeg-url"),
+            (self.ios_view.is_some(), "--ios-view"),
             (self.monitors.is_some(), "--monitors"),
             (self.typewriter, "--typewriter"),
             (self.no_typewriter, "--no-typewriter"),
@@ -968,6 +1169,8 @@ impl Options {
             (self.play_audio, "--play-audio"),
             (self.speaker_device.is_some(), "--speaker-device"),
             (self.speak_labels, "--speak-labels"),
+            (self.task_memory, "--task-memory"),
+            (self.no_task_memory, "--no-task-memory"),
             (self.reasoning_effort.is_some(), "--reasoning-effort"),
             (self.fps.is_some(), "--fps"),
             (self.timeout.is_some(), "--timeout"),
@@ -975,6 +1178,14 @@ impl Options {
             (self.planner, "--planner"),
             (self.no_planner, "--no-planner"),
             (self.planner_model.is_some(), "--planner-model"),
+            (
+                self.planner_reasoning_effort.is_some(),
+                "--planner-reasoning-effort",
+            ),
+            (
+                self.planner_service_tier.is_some(),
+                "--planner-service-tier",
+            ),
             (self.planner_interval.is_some(), "--planner-interval"),
             (
                 self.planner_review_on_report.is_some(),
@@ -997,6 +1208,11 @@ impl Options {
             (self.llm_model.is_some(), "--llm-model"),
             (self.llm_api_key.is_some(), "--llm-api-key"),
             (self.llm_api_key_env.is_some(), "--llm-api-key-env"),
+            (
+                self.llm_reasoning_effort.is_some(),
+                "--llm-reasoning-effort",
+            ),
+            (self.llm_service_tier.is_some(), "--llm-service-tier"),
             (self.agent_mode.is_some(), "--agent-mode"),
             (self.no_uia, "--no-uia"),
             (self.no_instant, "--no-instant"),
@@ -1062,7 +1278,12 @@ impl Options {
     }
 
     fn load_session_config_from(&mut self, config_dir: Option<&Path>) -> Result<()> {
-        if self.login || self.install_gnome_extension {
+        if self.login
+            || self.install_gnome_extension
+            || self.check_update
+            || self.update
+            || self.reset_task_memory
+        {
             return Ok(());
         }
         let Some(path) = resolve_load_path_in(config_dir, self.session_config.as_deref()) else {
@@ -1138,10 +1359,6 @@ impl Options {
             "--bar cannot be combined with --probe, --ui, or --interactive"
         );
         ensure!(
-            !self.bar || self.transport() == Transport::Rust,
-            "--bar requires --transport rust"
-        );
-        ensure!(
             !self.system_audio() || (self.mode.is_desktop() && self.transport() == Transport::Rust),
             "--system-audio requires --mode linux or --mode windows and the native Rust transport"
         );
@@ -1155,8 +1372,15 @@ impl Options {
         self.wake_config().validate()?;
         if self.wake_word {
             ensure!(
-                !self.probe && !self.login && !self.demo && !self.install_gnome_extension,
-                "--wake-word cannot be combined with --probe, --login, --demo, or --install-gnome-extension"
+                !self.probe
+                    && !self.login
+                    && !self.demo
+                    && !self.mcp
+                    && !self.install_gnome_extension
+                    && !self.check_update
+                    && !self.update
+                    && !self.reset_task_memory,
+                "--wake-word cannot be combined with --probe, --login, --demo, --mcp, --install-gnome-extension, --check-update, --update, or --reset-task-memory"
             );
             ensure!(
                 !self.ui && !self.interactive,
@@ -1195,16 +1419,11 @@ impl Options {
         if let Some(path) = &self.audio_output {
             ensure!(!path.exists(), "Choose a new file for --audio-output");
         }
+        #[cfg(not(windows))]
         if self.speak_labels() {
-            #[cfg(not(windows))]
             ensure!(
                 executable("espeak-ng").is_some(),
                 "Local readback requires espeak-ng"
-            );
-            #[cfg(windows)]
-            ensure!(
-                executable("powershell").is_some() || executable("pwsh").is_some(),
-                "Local readback requires PowerShell on Windows"
             );
         }
         #[cfg(not(windows))]
@@ -1234,7 +1453,7 @@ impl Options {
         self.timeout_secs()
             .map(Duration::from_secs_f64)
             .or_else(|| {
-                (!self.ui && !self.bar && !self.wake_word_enabled())
+                (!self.ui && !self.bar && !self.mcp && !self.wake_word_enabled())
                     .then_some(Duration::from_secs(35))
             })
     }
@@ -1243,6 +1462,7 @@ impl Options {
         self.prompt.is_none()
             && self.mode == Mode::Sandbox
             && !self.demo
+            && !self.mcp
             && !self.bar
             && !self.ui
             && !self.interactive
@@ -1268,6 +1488,7 @@ impl Options {
     }
 }
 
+#[cfg_attr(not(feature = "wake-word"), allow(dead_code))]
 pub(crate) fn default_data_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -1294,13 +1515,18 @@ pub(crate) fn default_mic_available() -> bool {
 }
 
 #[cfg(unix)]
-pub fn executable(name: &str) -> Option<PathBuf> {
-    env::split_paths(&env::var_os("PATH")?)
+fn executable_in(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    env::split_paths(path_env?)
         .map(|dir| dir.join(name))
         .find(|path| {
             path.metadata()
                 .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })
+}
+
+#[cfg(unix)]
+pub fn executable(name: &str) -> Option<PathBuf> {
+    executable_in(name, env::var_os("PATH").as_deref())
 }
 
 #[cfg(windows)]
@@ -1334,38 +1560,100 @@ pub fn executable(name: &str) -> Option<PathBuf> {
     None
 }
 
-#[cfg(not(windows))]
-pub fn chrome() -> Option<PathBuf> {
-    ["google-chrome", "google-chrome-stable", "chromium"]
-        .into_iter()
-        .find_map(executable)
+#[cfg(any(windows, test))]
+const WINDOWS_BROWSER_FAMILIES: &[(&str, &[&str])] = &[
+    ("chrome", &["Google", "Chrome", "Application", "chrome.exe"]),
+    ("chromium", &["Chromium", "Application", "chromium.exe"]),
+    (
+        "msedge",
+        &["Microsoft", "Edge", "Application", "msedge.exe"],
+    ),
+];
+
+fn dedup_push(paths: &mut Vec<PathBuf>, seen: &mut Vec<PathBuf>, path: PathBuf) {
+    if !path.is_file() {
+        return;
+    }
+    let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    let duplicate = seen.iter().any(|existing| {
+        existing == &key
+            || (cfg!(windows)
+                && existing
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&key.to_string_lossy()))
+    });
+    if !duplicate {
+        seen.push(key);
+        paths.push(path);
+    }
 }
 
-#[cfg(windows)]
-pub fn chrome() -> Option<PathBuf> {
-    for name in ["chrome", "chromium", "msedge"] {
-        if let Some(found) = executable(name) {
-            return Some(found);
+#[cfg(any(windows, test))]
+fn resolve_browser_families<F>(
+    families: &[(&str, &[&str])],
+    install_roots: &[PathBuf],
+    mut find_on_path: F,
+) -> Vec<PathBuf>
+where
+    F: FnMut(&str) -> Option<PathBuf>,
+{
+    let mut paths = Vec::new();
+    let mut seen = Vec::new();
+    for &(name, rel_segments) in families {
+        // Resolve by family first so Edge on PATH never masks Chrome, while
+        // preferring a user's PATH entry over system installs within each family.
+        if let Some(found) = find_on_path(name) {
+            dedup_push(&mut paths, &mut seen, found);
         }
-    }
-    for (env_var, suffix) in [
-        ("PROGRAMFILES", r"Google\Chrome\Application\chrome.exe"),
-        ("PROGRAMFILES(X86)", r"Google\Chrome\Application\chrome.exe"),
-        ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
-        ("PROGRAMFILES", r"Microsoft\Edge\Application\msedge.exe"),
-        (
-            "PROGRAMFILES(X86)",
-            r"Microsoft\Edge\Application\msedge.exe",
-        ),
-    ] {
-        if let Some(base) = env::var_os(env_var) {
-            let path = PathBuf::from(base).join(suffix);
-            if path.is_file() {
-                return Some(path);
+        for root in install_roots {
+            let mut candidate = root.clone();
+            for segment in rel_segments {
+                candidate.push(segment);
             }
+            dedup_push(&mut paths, &mut seen, candidate);
         }
     }
-    None
+    paths
+}
+
+#[cfg(not(windows))]
+fn browser_candidates_in(path_env: Option<&OsStr>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut seen = Vec::new();
+    for name in [
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+    ] {
+        if let Some(found) = executable_in(name, path_env) {
+            dedup_push(&mut paths, &mut seen, found);
+        }
+    }
+    paths
+}
+
+pub fn chrome() -> Option<PathBuf> {
+    browser_candidates().into_iter().next()
+}
+
+pub(crate) fn browser_candidates() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let roots: Vec<PathBuf> = ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"]
+            .into_iter()
+            .filter_map(|var| {
+                env::var_os(var)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .collect();
+        resolve_browser_families(WINDOWS_BROWSER_FAMILIES, &roots, executable)
+    }
+    #[cfg(not(windows))]
+    {
+        browser_candidates_in(env::var_os("PATH").as_deref())
+    }
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1442,6 +1730,8 @@ mod tests {
         opts.load_session_config()?;
         assert_eq!(opts.context(), Some("Override"));
         std::fs::write(&path, r#"{"unknown_field":true}"#)?;
+        assert!(parse().load_session_config().is_ok());
+        std::fs::write(&path, r#"{"context":[123]}"#)?;
         assert!(parse().load_session_config().is_err());
         Ok(())
     }
@@ -1655,6 +1945,27 @@ mod tests {
     }
 
     #[test]
+    fn idle_timeout_is_opt_in_and_independent_of_the_session_limit() {
+        assert!(
+            Options::parse_from(["freefall", "--bar"])
+                .idle_timeout
+                .is_none()
+        );
+        assert!(Options::try_parse_from(["freefall", "--idle-timeout", "180"]).is_err());
+        assert!(Options::try_parse_from(["freefall", "--bar", "--idle-timeout", "0"]).is_err());
+        let opts = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--idle-timeout",
+            "180",
+            "--timeout",
+            "600",
+        ]);
+        assert_eq!(opts.idle_timeout, Some(180));
+        assert_eq!(opts.limit(), Some(Duration::from_secs(600)));
+    }
+
+    #[test]
     fn demo_and_bar_flags_validate_and_disable_sandbox_auto_prompt() {
         let demo = Options::parse_from(["freefall", "--demo"]);
         assert!(demo.demo);
@@ -1689,7 +2000,8 @@ mod tests {
             &["--bar", "--ui"],
             &["--bar", "--interactive"],
             &["--bar", "--probe"],
-            &["--bar", "--transport", "chrome"],
+            &["--bar", "--transport", "chrome", "--mic"],
+            &["--bar", "--transport", "chrome", "--wake-word"],
             &["--wake-word", "--demo"],
             &["--wake-word", "--ui"],
             &["--wake-word", "--interactive"],
@@ -1706,6 +2018,18 @@ mod tests {
                 "expected error for {args:?}"
             );
         }
+        #[cfg(any(target_os = "linux", windows))]
+        assert!(
+            Options::parse_from([
+                "freefall",
+                "--bar",
+                "--transport",
+                "chrome",
+                "--system-audio",
+            ])
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
@@ -2036,6 +2360,7 @@ argv = ["uname", "-sm"]
         let mut updated = ConfigFile {
             bar_theme: Some(BarTheme::Dark),
             close_to_tray: Some(true),
+            auto_update: Some(false),
             mic: Some(false),
             mic_device: Some("config-mic".into()),
             system_audio: Some(false),
@@ -2061,6 +2386,7 @@ argv = ["uname", "-sm"]
             stt: None,
             wake_word: None,
             actions: Actions::default(),
+            ..Default::default()
         };
         updated.set_wake_config(&WakeConfig {
             enabled: true,
@@ -2206,6 +2532,31 @@ argv = ["uname", "-sm"]
         let multi = Options::parse_from(["freefall", "--bar", "--allow-multiple"]);
         assert!(multi.allow_multiple);
         assert!(multi.bar);
+
+        let check = Options::parse_from(["freefall", "--check-update"]);
+        assert!(check.check_update);
+        assert!(!check.update);
+        assert!(check.validate().is_ok());
+
+        let update = Options::parse_from(["freefall", "--update"]);
+        assert!(update.update);
+        assert!(!update.check_update);
+        assert!(update.validate().is_ok());
+
+        let mut no_auto = Options::parse_from(["freefall", "--bar", "--no-auto-update"]);
+        assert!(!no_auto.auto_update());
+        no_auto.apply_config(&ConfigFile {
+            auto_update: Some(true),
+            ..Default::default()
+        });
+        assert!(!no_auto.auto_update());
+
+        let mut cfg_auto = Options::parse_from(["freefall", "--bar"]);
+        cfg_auto.apply_config(&ConfigFile {
+            auto_update: Some(false),
+            ..Default::default()
+        });
+        assert!(!cfg_auto.auto_update());
 
         let mut with_cfg = Options::parse_from(["freefall", "--bar"]);
         with_cfg.apply_config(&ConfigFile {
@@ -2398,6 +2749,361 @@ language = "zh"
         native_stt.validate()?;
         assert_eq!(native_stt.stt_config().backend, SttBackendKind::WindowsNative);
         assert!(native_stt.stt_config().is_ready());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_browser_candidates_deduplicate_symlinks_and_include_chromium_browser() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let opt = dir.path().join("opt");
+        let bin1 = dir.path().join("bin1");
+        let bin2 = dir.path().join("bin2");
+        fs::create_dir_all(&opt)?;
+        fs::create_dir_all(&bin1)?;
+        fs::create_dir_all(&bin2)?;
+
+        let write_exec = |path: &Path| -> Result<()> {
+            fs::write(path, "#!/bin/sh\nexit 0\n")?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+            Ok(())
+        };
+
+        let real_chrome = opt.join("google-chrome");
+        write_exec(&real_chrome)?;
+        let link_chrome = bin1.join("google-chrome");
+        let link_stable = bin1.join("google-chrome-stable");
+        symlink(&real_chrome, &link_chrome)?;
+        symlink(&real_chrome, &link_stable)?;
+
+        let chromium_browser = bin2.join("chromium-browser");
+        write_exec(&chromium_browser)?;
+
+        let path_env = env::join_paths([&bin1, &bin2])?;
+        let candidates = browser_candidates_in(Some(path_env.as_os_str()));
+        assert_eq!(candidates, vec![link_chrome, chromium_browser]);
+        Ok(())
+    }
+
+    #[test]
+    fn browser_families_prefer_path_within_family_without_edge_masking_chrome() -> Result<()> {
+        // Keep extensionless lookup names so Windows PATHEXT (.cmd/.bat) continues to work.
+        assert_eq!(
+            WINDOWS_BROWSER_FAMILIES
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>(),
+            vec!["chrome", "chromium", "msedge"]
+        );
+
+        let dir = tempfile::tempdir()?;
+        let program_files = dir.path().join("ProgramFiles");
+        let local_appdata = dir.path().join("LocalAppData");
+        let path_dir = dir.path().join("PathBin");
+
+        let sys_chrome = program_files
+            .join("Google")
+            .join("Chrome")
+            .join("Application")
+            .join("chrome.exe");
+        let user_chrome = local_appdata
+            .join("Google")
+            .join("Chrome")
+            .join("Application")
+            .join("chrome.exe");
+        let sys_edge = program_files
+            .join("Microsoft")
+            .join("Edge")
+            .join("Application")
+            .join("msedge.exe");
+        let path_edge = path_dir.join("msedge.cmd");
+        let path_chrome = path_dir.join("chrome.cmd");
+
+        for file in [
+            &sys_chrome,
+            &user_chrome,
+            &sys_edge,
+            &path_edge,
+            &path_chrome,
+        ] {
+            if let Some(parent) = file.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(file, b"stub")?;
+        }
+
+        let roots = vec![program_files.clone(), local_appdata.clone()];
+
+        // Edge on PATH must never mask installed Chrome.
+        let edge_only_on_path =
+            resolve_browser_families(WINDOWS_BROWSER_FAMILIES, &roots, |name| {
+                (name == "msedge").then(|| path_edge.clone())
+            });
+        assert_eq!(
+            edge_only_on_path,
+            vec![
+                sys_chrome.clone(),
+                user_chrome.clone(),
+                path_edge.clone(),
+                sys_edge.clone(),
+            ]
+        );
+
+        // Within each family, a user's PATH entry comes before system installs.
+        let chrome_and_edge_on_path =
+            resolve_browser_families(WINDOWS_BROWSER_FAMILIES, &roots, |name| match name {
+                "chrome" => Some(path_chrome.clone()),
+                "msedge" => Some(path_edge.clone()),
+                _ => None,
+            });
+        assert_eq!(
+            chrome_and_edge_on_path,
+            vec![
+                path_chrome,
+                sys_chrome.clone(),
+                user_chrome.clone(),
+                path_edge,
+                sys_edge.clone(),
+            ]
+        );
+
+        // A PATH entry pointing at the same binary as an install root is deduplicated.
+        let deduped = resolve_browser_families(WINDOWS_BROWSER_FAMILIES, &roots, |name| {
+            (name == "chrome").then(|| sys_chrome.clone())
+        });
+        assert_eq!(deduped, vec![sys_chrome, user_chrome, sys_edge]);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_flag_parses_validates_and_disables_demo_wake_and_timeout() -> Result<()> {
+        let mcp = Options::try_parse_from(["landdive", "--mcp"])?;
+        assert!(mcp.mcp);
+        assert!(!mcp.demo());
+        assert!(!mcp.wake_word_enabled());
+        assert_eq!(mcp.limit(), None);
+        mcp.validate()?;
+
+        for conflict in ["--bar", "--probe", "--demo", "--login", "--ui", "--interactive"] {
+            assert!(
+                Options::try_parse_from(["landdive", "--mcp", conflict]).is_err(),
+                "--mcp should conflict with {conflict}"
+            );
+        }
+        assert!(
+            Options::parse_from(["landdive", "--mcp", "--wake-word"])
+                .validate()
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn task_memory_planner_and_llm_speed_flags_round_trip_with_config_toml() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg_path = dir.path().join("config.toml");
+
+        let llm = LlmConfig {
+            reasoning_effort: "high".into(),
+            service_tier: "fast".into(),
+            ..LlmConfig::default()
+        };
+        let saved = ConfigFile {
+            task_memory: Some(true),
+            reasoning_effort: Some("xhigh".into()),
+            planner: Some(PlannerConfig {
+                enabled: true,
+                reasoning_effort: "xhigh".into(),
+                service_tier: "fast".into(),
+                ..Default::default()
+            }),
+            llm: Some(llm),
+            ..Default::default()
+        };
+        saved.save_to_path(&cfg_path)?;
+
+        // Loading persisted config.toml restores task_memory, planner speed, and LLM tuning.
+        let mut from_cfg = Options::parse_from([
+            "landdive",
+            "--prompt",
+            "check status",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ]);
+        from_cfg.load_session_config()?;
+        from_cfg.validate()?;
+        assert!(from_cfg.task_memory_enabled());
+        assert_eq!(from_cfg.reasoning_effort(), "xhigh");
+        let planner = from_cfg.planner_config();
+        assert_eq!(planner.reasoning_effort, "xhigh");
+        assert_eq!(planner.service_tier, "fast");
+        assert!(planner.fast_mode());
+        assert_eq!(planner.request_service_tier(), Some("priority"));
+        let llm_cfg = from_cfg.llm_config();
+        assert_eq!(llm_cfg.reasoning_effort, "high");
+        assert_eq!(llm_cfg.service_tier, "fast");
+        assert_eq!(llm_cfg.request_service_tier(), Some("priority"));
+
+        // Explicit CLI overrides take precedence over config.toml and register in override flags.
+        let mut overridden = Options::parse_from([
+            "landdive",
+            "--prompt",
+            "check status",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--no-task-memory",
+            "--reasoning-effort",
+            "xhigh",
+            "--planner-reasoning-effort",
+            "medium",
+            "--planner-service-tier",
+            "default",
+            "--llm-reasoning-effort",
+            "xhigh",
+            "--llm-service-tier",
+            "flex",
+        ]);
+        overridden.load_session_config()?;
+        overridden.validate()?;
+        assert!(!overridden.task_memory_enabled());
+        let planner_ov = overridden.planner_config();
+        assert_eq!(planner_ov.reasoning_effort, "medium");
+        assert!(planner_ov.service_tier.is_empty());
+        assert!(!planner_ov.fast_mode());
+        let llm_ov = overridden.llm_config();
+        assert_eq!(llm_ov.reasoning_effort, "xhigh");
+        assert_eq!(llm_ov.service_tier, "flex");
+        assert_eq!(llm_ov.request_service_tier(), Some("flex"));
+        let flags = overridden.cli_config_override_flags();
+        assert!(flags.contains(&"--no-task-memory"));
+        assert!(flags.contains(&"--planner-reasoning-effort"));
+        assert!(flags.contains(&"--planner-service-tier"));
+        assert!(flags.contains(&"--llm-reasoning-effort"));
+        assert!(flags.contains(&"--llm-service-tier"));
+
+        // Default without config/CLI keeps task_memory disabled; --task-memory enables it.
+        let plain = Options::parse_from(["landdive"]);
+        assert!(!plain.task_memory_enabled());
+        let enabled_cli = Options::parse_from(["landdive", "--task-memory"]);
+        assert!(enabled_cli.task_memory_enabled());
+        assert!(
+            enabled_cli
+                .cli_config_override_flags()
+                .contains(&"--task-memory")
+        );
+
+        // Mutually exclusive & reset flags behave as expected.
+        assert!(
+            Options::try_parse_from(["landdive", "--task-memory", "--no-task-memory"]).is_err()
+        );
+        let reset = Options::try_parse_from(["landdive", "--reset-task-memory"])?;
+        assert!(reset.reset_task_memory);
+        assert!(!reset.task_memory_enabled());
+        reset.validate()?;
+        for conflict in ["--bar", "--probe", "--demo", "--login", "--mcp"] {
+            assert!(
+                Options::try_parse_from(["landdive", "--reset-task-memory", conflict]).is_err(),
+                "--reset-task-memory should conflict with {conflict}"
+            );
+        }
+
+        // Invalid LLM / planner speed overrides fail validate().
+        assert!(
+            Options::parse_from(["landdive", "--llm-reasoning-effort", "bogus"])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            Options::parse_from(["landdive", "--llm-service-tier", "turbo"])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            Options::parse_from(["landdive", "--planner-service-tier", "Fast Mode"])
+                .validate()
+                .is_err()
+        );
+
+        // `save_review_change` preserves persisted task_memory and planner/llm speed fields.
+        from_cfg.save_review_change(ReviewChange::IntervalSeconds(30))?;
+        let reloaded = ConfigFile::load_from_path(&cfg_path)?;
+        assert_eq!(reloaded.task_memory, Some(true));
+        let reloaded_planner = reloaded.planner.unwrap();
+        assert_eq!(reloaded_planner.interval_seconds, 30);
+        assert_eq!(reloaded_planner.reasoning_effort, "xhigh");
+        assert_eq!(reloaded_planner.service_tier, "fast");
+        let reloaded_llm = reloaded.llm.unwrap();
+        assert_eq!(reloaded_llm.reasoning_effort, "high");
+        assert_eq!(reloaded_llm.service_tier, "fast");
+        Ok(())
+    }
+
+    #[test]
+    fn ios_view_flag_overrides_config_and_only_affects_ios_mode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "ios_wda_url = \"http://127.0.0.1:8100\"\nios_mjpeg_url = \"off\"\nios_view = \"text\"\n",
+        )?;
+
+        let mut from_cfg = Options::parse_from([
+            "landdive",
+            "--mode",
+            "ios",
+            "--config",
+            path.to_str().unwrap(),
+        ]);
+        from_cfg.load_session_config()?;
+        assert_eq!(from_cfg.ios_view(), IosView::Text);
+        assert!(from_cfg.ios_text_only());
+        assert_eq!(from_cfg.ios_mjpeg_url().as_deref(), Some("off"));
+        assert!(!from_cfg.cli_config_override_flags().contains(&"--ios-view"));
+
+        let mut overridden = Options::parse_from([
+            "landdive",
+            "--mode",
+            "ios",
+            "--config",
+            path.to_str().unwrap(),
+            "--ios-wda-url",
+            "http://127.0.0.1:8200",
+            "--ios-mjpeg-url",
+            "http://127.0.0.1:9200",
+            "--ios-view",
+            "window",
+        ]);
+        overridden.load_session_config()?;
+        assert_eq!(overridden.ios_view(), IosView::Window);
+        assert!(!overridden.ios_text_only());
+        assert_eq!(
+            overridden.ios_wda_url().as_deref(),
+            Some("http://127.0.0.1:8200")
+        );
+        assert_eq!(
+            overridden.ios_mjpeg_url().as_deref(),
+            Some("http://127.0.0.1:9200")
+        );
+        let flags = overridden.cli_config_override_flags();
+        assert!(flags.contains(&"--ios-wda-url"));
+        assert!(flags.contains(&"--ios-mjpeg-url"));
+        assert!(flags.contains(&"--ios-view"));
+
+        for mode in ["sandbox", "linux", "windows", "android"] {
+            let mut other = Options::parse_from([
+                "landdive",
+                "--mode",
+                mode,
+                "--config",
+                path.to_str().unwrap(),
+                "--ios-view",
+                "text",
+            ]);
+            other.load_session_config()?;
+            assert!(!other.ios_text_only(), "mode {mode} must ignore ios_view");
+        }
         Ok(())
     }
 }

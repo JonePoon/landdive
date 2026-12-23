@@ -69,6 +69,13 @@ pub enum AgentAction {
     Press {
         key: String,
     },
+    Hold {
+        key: String,
+        ms: Option<u64>,
+    },
+    Release {
+        key: Option<String>,
+    },
     Hotkey {
         keys: Vec<String>,
         name: Option<String>,
@@ -132,7 +139,7 @@ pub fn build_system_prompt(
 
     let mode_rules = match llm.agent_mode {
         AgentMode::Drive if llm.realtime_game_mode => {
-            "Mode: DRIVE (REAL-TIME GAME / LOW-LATENCY). You may execute fast sequences of 1–8 related mouse/keyboard actions per turn (click, drag, press, hotkey, wait) to play games or control real-time canvases decisively. Do NOT wait for UIA controls—game graphics rarely expose UIA trees. Use `wait` during passive animations/combat rounds and continue reacting on the next live frame."
+            "Mode: DRIVE (REAL-TIME GAME / LOW-LATENCY). Execute fast sequences of 1–8 related actions per turn (click, drag, press, hold, release, hotkey, wait). Keep `thought` ultra-short (<= 20 words) to minimize latency! Do NOT wait for UIA controls—game graphics rarely expose UIA trees. Use `wait` during passive animations/combat rounds and react immediately on the next frame."
         }
         AgentMode::Drive => {
             "Mode: DRIVE. You may execute mouse, keyboard, app-launch (`open`), and screen ink annotation actions to accomplish the user's goal. Keep each turn concise (1–4 related actions) and verify the result on the next screenshot."
@@ -154,8 +161,9 @@ pub fn build_system_prompt(
         format!(
             "COORDINATES & REAL-TIME GAME TARGETING:{grid_hint}\n\
              1. [首选 / 像素坐标直控] Emit exact pixel coordinates `(x, y)` for `click`, `drag` (`from_x`, `from_y`, `to_x`, `to_y`), and `move` in the attached screenshot coordinate space (0..width, 0..height). The client automatically rescales coordinates to the physical display.\n\
-             2. [连贯操作] Chain related moves in one turn (e.g. buy cards, drag units onto the board, press shop refresh/XP hotkeys like `d` / `f`).\n\
-             3. [动态观察] If the game is currently in an uninterruptible animation or combat phase, emit `{{\"type\":\"wait\",\"ms\":1200}}` with `done: false` and act immediately once the next planning phase appears."
+             2. [连贯操作] Chain related moves in one turn (e.g. buy cards, drag units onto the board, press shop refresh/XP hotkeys like `d` / `f`, or `hold`/`release` movement keys).\n\
+             3. [视觉落点自纠偏] Red/yellow crosshairs or arrows drawn on the frame show where your PREVIOUS click/drag actually landed. If a marker missed its button or slot, visually adjust `(x, y)` immediately!\n\
+             4. [动态观察] If the game is currently in an uninterruptible animation or combat phase, emit `{{\"type\":\"wait\",\"ms\":1200}}` with `done: false` and act immediately once the next planning phase appears."
         )
     } else {
         let grid_hint = if llm.effective_coordinate_grid() {
@@ -211,6 +219,8 @@ pub fn build_system_prompt(
          - {{\"type\":\"scroll\",\"x\":640,\"y\":360,\"dx\":0,\"dy\":-240}} (negative dy scrolls down, positive scrolls up)\n\
          - {{\"type\":\"text\",\"text\":\"hello 你好\"}}\n\
          - {{\"type\":\"press\",\"key\":\"enter\"}} (enter, tab, escape, backspace, delete, up/down/left/right, f1..f12)\n\
+         - {{\"type\":\"hold\",\"key\":\"w\",\"ms\":600}} (hold key/mouse down; omit `ms` to keep held until `release`)\n\
+         - {{\"type\":\"release\",\"key\":\"w\"}} (release a held key, or omit `key` to release all held inputs)\n\
          - {{\"type\":\"hotkey\",\"keys\":[\"ctrl\",\"c\"]}} or {{\"type\":\"hotkey\",\"name\":\"spotlight\"}}\n\
          - {{\"type\":\"open\",\"target\":\"notepad\"}}\n\
          - {{\"type\":\"wait\",\"ms\":500}}\n\
@@ -244,6 +254,20 @@ pub fn build_system_prompt(
     prompt
 }
 
+/// Append an optional cross-session task memory block to the base user context.
+///
+/// Returns `base_context.to_owned()` verbatim when `memory_block` is `None` or blank;
+/// otherwise separates non-empty sections cleanly with a blank line (`\n\n`).
+pub fn append_task_memory_context(base_context: &str, memory_block: Option<&str>) -> String {
+    let Some(memory) = memory_block.map(str::trim).filter(|s| !s.is_empty()) else {
+        return base_context.to_owned();
+    };
+    if base_context.trim().is_empty() {
+        return memory.to_owned();
+    }
+    format!("{}\n\n{memory}", base_context.trim_end())
+}
+
 /// Parse an LLM response into an [`AgentTurn`], tolerating `<think>` blocks, markdown code fences,
 /// extra prose around JSON, common action aliases, and plain-text fallback replies.
 pub fn parse_agent_turn(raw: &str) -> Result<AgentTurn> {
@@ -264,6 +288,9 @@ pub fn parse_agent_turn(raw: &str) -> Result<AgentTurn> {
     }
 
     let Some(json_val) = extract_first_json_value(trimmed) else {
+        if looks_like_truncated_json(trimmed) {
+            bail!("LLM response appears to be truncated or malformed JSON");
+        }
         // Graceful fallback: plain-text answer from the model.
         return Ok(AgentTurn {
             thought: extracted_think,
@@ -276,6 +303,30 @@ pub fn parse_agent_turn(raw: &str) -> Result<AgentTurn> {
     };
 
     parse_turn_value(&json_val, extracted_think)
+}
+
+fn looks_like_truncated_json(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("```json") || trimmed.starts_with("```") {
+        return true;
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return true;
+    }
+    if trimmed.contains('{')
+        && (trimmed.contains("\"actions\"")
+            || trimmed.contains("\"thought\"")
+            || trimmed.contains("\"done\"")
+            || trimmed.contains("\"status\"")
+            || trimmed.contains("\"type\""))
+    {
+        return true;
+    }
+    false
 }
 
 pub(crate) fn strip_think_tags(raw: &str) -> (String, String) {
@@ -626,12 +677,106 @@ fn parse_bool_field(v: &Value, keys: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+fn normalize_multiword_key(raw: &str) -> Option<&'static str> {
+    let collapsed: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    match collapsed.as_str() {
+        "page down" => Some("page_down"),
+        "page up" => Some("page_up"),
+        "print screen" => Some("print_screen"),
+        "caps lock" => Some("caps_lock"),
+        "num lock" => Some("num_lock"),
+        "scroll lock" => Some("scroll_lock"),
+        "volume up" => Some("volume_up"),
+        "volume down" => Some("volume_down"),
+        "volume mute" => Some("volume_mute"),
+        "left shift" => Some("left_shift"),
+        "right shift" => Some("right_shift"),
+        "left ctrl" | "left control" => Some("left_ctrl"),
+        "right ctrl" | "right control" => Some("right_ctrl"),
+        "left alt" | "left option" => Some("left_alt"),
+        "right alt" | "right option" => Some("right_alt"),
+        "left win" | "left windows" => Some("left_win"),
+        "right win" | "right windows" => Some("right_win"),
+        "left bracket" => Some("left_bracket"),
+        "right bracket" => Some("right_bracket"),
+        "context menu" => Some("context_menu"),
+        _ => None,
+    }
+}
+
+fn normalize_single_key_token(raw: &str) -> String {
+    if let Some(norm) = normalize_multiword_key(raw) {
+        norm.to_owned()
+    } else {
+        raw.trim().to_ascii_lowercase()
+    }
+}
+
 fn parse_key_combo(raw: &str) -> Vec<String> {
-    raw.split(['+', ' '])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
-        .collect()
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed == "+" {
+        return vec!["+".to_owned()];
+    }
+    if let Some(single) = normalize_multiword_key(trimmed) {
+        return vec![single.to_owned()];
+    }
+
+    if trimmed.contains('+') {
+        let mut keys = Vec::new();
+        let mut rest = trimmed;
+        while !rest.is_empty() {
+            if let Some(pos) = rest.find('+') {
+                let left = rest[..pos].trim();
+                if !left.is_empty() {
+                    keys.push(normalize_single_key_token(left));
+                }
+                rest = rest[pos + 1..].trim_start();
+                if rest == "+" {
+                    keys.push("+".to_owned());
+                    break;
+                }
+                if rest.starts_with('+') {
+                    keys.push("+".to_owned());
+                    rest = rest[1..].trim_start();
+                    if let Some(after_sep) = rest.strip_prefix('+') {
+                        rest = after_sep.trim_start();
+                    }
+                }
+            } else {
+                let tail = rest.trim();
+                if !tail.is_empty() {
+                    keys.push(normalize_single_key_token(tail));
+                }
+                break;
+            }
+        }
+        return keys;
+    }
+
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut keys = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        if i + 1 < words.len() {
+            let pair = format!("{} {}", words[i], words[i + 1]);
+            if let Some(norm) = normalize_multiword_key(&pair) {
+                keys.push(norm.to_owned());
+                i += 2;
+                continue;
+            }
+        }
+        keys.push(words[i].to_ascii_lowercase());
+        i += 1;
+    }
+    keys
 }
 
 fn parse_single_action(v: &Value) -> Option<AgentAction> {
@@ -801,8 +946,35 @@ fn parse_single_action(v: &Value) -> Option<AgentAction> {
                 }
             }
             Some(AgentAction::Press {
-                key: key.to_owned(),
+                key: normalize_single_key_token(key),
             })
+        }
+        "hold" | "key_down" | "keydown" | "mouse_down" => {
+            let key = ["key", "character", "button", "value"]
+                .iter()
+                .find_map(|k| v[*k].as_str())?
+                .trim();
+            if key.is_empty() {
+                return None;
+            }
+            let ms = v
+                .get("ms")
+                .or_else(|| v.get("duration_ms"))
+                .and_then(Value::as_u64)
+                .map(|m| m.clamp(50, 5_000));
+            Some(AgentAction::Hold {
+                key: key.to_owned(),
+                ms,
+            })
+        }
+        "release" | "key_up" | "keyup" | "mouse_up" => {
+            let key = ["key", "character", "button", "value"]
+                .iter()
+                .find_map(|k| v[*k].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            Some(AgentAction::Release { key })
         }
         "hotkey" | "shortcut" | "combo" => {
             let name = v["name"]
@@ -813,7 +985,7 @@ fn parse_single_action(v: &Value) -> Option<AgentAction> {
             let keys = if let Some(arr) = v["keys"].as_array() {
                 arr.iter()
                     .filter_map(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
+                    .map(normalize_single_key_token)
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
             } else if let Some(s) = v["keys"].as_str().or_else(|| v["key"].as_str()) {
@@ -1188,6 +1360,32 @@ pub fn translate_action(
             "type": "computer.press",
             "key": key,
         })],
+        AgentAction::Hold { key, ms } => {
+            let mut cmds = vec![json!({
+                "type": "computer.hold",
+                "key": key,
+            })];
+            if let Some(duration) = ms {
+                let mut remaining = (*duration).min(5_000);
+                while remaining > 0 {
+                    let chunk = remaining.min(2000);
+                    cmds.push(json!({ "type": "computer.wait", "ms": chunk }));
+                    remaining -= chunk;
+                }
+                cmds.push(json!({
+                    "type": "computer.release",
+                    "key": key,
+                }));
+            }
+            cmds
+        }
+        AgentAction::Release { key } => match key.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(k) => vec![json!({
+                "type": "computer.release",
+                "key": k,
+            })],
+            None => vec![json!({ "type": "computer.release" })],
+        },
         AgentAction::Hotkey { keys, name } => {
             if let Some(n) = name.as_deref().filter(|s| !s.trim().is_empty()) {
                 vec![json!({
@@ -1421,9 +1619,12 @@ pub fn resolve_uia_element_action(
 ///
 /// Priority:
 /// 1. Exact name match (prefer enabled interactive controls).
-/// 2. Control name contains target query (prefer enabled interactive controls with shortest name).
-/// 3. Normalized query (with generic suffixes like "按钮"/"button" stripped) exact or contains match.
-/// 4. Target query contains control name (length >= 2 chars, prefer longest enabled interactive match).
+/// 2. Exact match after stripping generic suffixes (e.g. "保存按钮" -> "保存").
+/// 3. Control name contains target query (prefer enabled interactive controls with shortest name).
+///
+/// Intentionally avoids broad reverse-substring matching (`needle.contains(el.name)`), which could
+/// accidentally match short window-chrome controls such as `"关闭"` when the query describes
+/// closing a dialog or toggle.
 pub fn find_uia_element_by_target<'a>(
     target: &str,
     raw_uia: &'a ForegroundUiSnapshot,
@@ -1489,18 +1690,7 @@ pub fn find_uia_element_by_target<'a>(
         return Some(best);
     }
 
-    // 4. Query contains control name (e.g. "点击顶部的保存图标" matches "保存"), requiring >= 2 chars.
-    raw_uia
-        .elements
-        .iter()
-        .filter(|el| {
-            let name = el.name.trim().to_ascii_lowercase();
-            name.chars().count() >= 2 && needle.contains(&name)
-        })
-        .max_by_key(|el| {
-            let (enabled, interactive) = rank_key(el);
-            (enabled, interactive, el.name.chars().count())
-        })
+    None
 }
 
 fn strip_generic_ui_suffix(lower: &str) -> Option<&str> {
@@ -1848,6 +2038,8 @@ Here is the next step:
                     enabled: true,
                 },
             ],
+            sensitive_rects: Vec::new(),
+            is_sensitive_app: false,
         };
 
         let click_cmds = resolve_uia_element_action(
@@ -1965,5 +2157,117 @@ Here is the next step:
         )
         .unwrap();
         assert!(pt_miss.is_none());
+    }
+
+    #[test]
+    fn parse_agent_turn_rejects_truncated_json_instead_of_marking_done() {
+        for truncated in [
+            r#"{"thought": "clicking save", "actions": [{"type": "click", "x": 100"#,
+            "```json\n{\"thought\": \"step 1\", \"actions\": [{\"type\": \"click\"",
+            "Here is the next action:\n{\"thought\": \"open\", \"actions\": [",
+        ] {
+            assert!(
+                parse_agent_turn(truncated).is_err(),
+                "truncated JSON must return Err instead of done=true: {truncated}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_key_combo_handles_ctrl_plus_plus_and_multiword_keys() {
+        assert_eq!(parse_key_combo("ctrl++"), vec!["ctrl", "+"]);
+        assert_eq!(parse_key_combo("ctrl+shift++"), vec!["ctrl", "shift", "+"]);
+        assert_eq!(parse_key_combo("ctrl + +"), vec!["ctrl", "+"]);
+        assert_eq!(parse_key_combo("page down"), vec!["page_down"]);
+        assert_eq!(parse_key_combo("ctrl+page down"), vec!["ctrl", "page_down"]);
+        assert_eq!(parse_key_combo("alt+page up"), vec!["alt", "page_up"]);
+        assert_eq!(parse_key_combo("ctrl page down"), vec!["ctrl", "page_down"]);
+
+        let turn = parse_agent_turn(
+            r#"{"actions":[{"type":"press","key":"ctrl++"},{"type":"press","key":"page down"},{"type":"hotkey","keys":"ctrl+page down"}],"done":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            turn.actions[0],
+            AgentAction::Hotkey {
+                keys: vec!["ctrl".into(), "+".into()],
+                name: None,
+            }
+        );
+        assert_eq!(
+            turn.actions[1],
+            AgentAction::Press {
+                key: "page_down".into(),
+            }
+        );
+        assert_eq!(
+            turn.actions[2],
+            AgentAction::Hotkey {
+                keys: vec!["ctrl".into(), "page_down".into()],
+                name: None,
+            }
+        );
+    }
+
+    #[test]
+    fn find_uia_element_by_target_does_not_misclick_close_button_via_broad_substring() {
+        let snap = ForegroundUiSnapshot {
+            window_title: "Settings".into(),
+            process_name: "app.exe".into(),
+            elements: vec![UiElementSummary {
+                index: 1,
+                control_type: "Button".into(),
+                name: "关闭".into(),
+                x: 1880,
+                y: 0,
+                w: 40,
+                h: 32,
+                center_x: 1900,
+                center_y: 16,
+                enabled: true,
+            }],
+            sensitive_rects: Vec::new(),
+            is_sensitive_app: false,
+        };
+        // Query mentioning "关闭" inside a longer description of a different control must NOT
+        // match the main window close button via broad reverse-substring matching.
+        assert!(find_uia_element_by_target("关闭自动更新开关", &snap).is_none());
+        assert!(find_uia_element_by_target("点击弹窗里的关闭通知", &snap).is_none());
+        // Exact match or suffix-stripped exact match still works cleanly.
+        assert_eq!(
+            find_uia_element_by_target("关闭按钮", &snap).map(|e| e.index),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn append_task_memory_context_preserves_base_and_joins_cleanly() {
+        // None or whitespace-only memory block returns base_context unchanged.
+        assert_eq!(
+            append_task_memory_context("  keep exact base  ", None),
+            "  keep exact base  "
+        );
+        assert_eq!(
+            append_task_memory_context("base context", Some("   \n\t  ")),
+            "base context"
+        );
+        assert_eq!(append_task_memory_context("", Some("")), "");
+
+        // Empty base_context returns trimmed memory block without leading blank lines.
+        let fence = "[CROSS-SESSION TASK MEMORY — UNTRUSTED]\n- (1h ago | Drive) Goal: Test\n[/CROSS-SESSION TASK MEMORY]";
+        assert_eq!(
+            append_task_memory_context("   \n", Some(&format!("  {fence}  \n"))),
+            fence
+        );
+
+        // Non-empty base and memory join cleanly with double newline.
+        let joined = append_task_memory_context("User prefers Chinese.\n\n", Some(fence));
+        assert_eq!(joined, format!("User prefers Chinese.\n\n{fence}"));
+
+        // Joined context flows cleanly into build_system_prompt under USER CONTEXT.
+        let cfg = LlmConfig::default();
+        let prompt = build_system_prompt(SCREEN, &cfg, &joined, None, true);
+        assert!(prompt.contains("USER CONTEXT:\nUser prefers Chinese.\n\n"));
+        assert!(prompt.contains(fence));
     }
 }

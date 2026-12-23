@@ -7,11 +7,14 @@
 
 use std::time::{Duration, Instant};
 
+mod hdr;
+
 use anyhow::{Result, ensure};
+use bytes::Bytes;
 use image::{RgbImage, codecs::jpeg::JpegEncoder};
 
-use super::capture::ActionBanner;
-use crate::protocol::Screen;
+use super::capture::{ActionBanner, WindowsMonitorInfo};
+use crate::frame::{FrameEncoding, VideoFrame};
 
 const MAX_CAPTURE_PIXELS: u64 = 64 * 1024 * 1024;
 const DXGI_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
@@ -73,6 +76,45 @@ pub(crate) fn select_dxgi_output(
         .or_else(|| outputs.iter().position(|o| o.contains(cx, cy)))
         .or_else(|| outputs.iter().position(|o| o.left == 0 && o.top == 0))
         .or_else(|| (!outputs.is_empty()).then_some(0))
+}
+
+/// Reconcile a single-monitor Windows capture target against newly enumerated displays
+/// after a display change, matching by device name first, then monitor ID, center point,
+/// primary monitor, or first valid display.
+pub(crate) fn reconcile_monitor_target(
+    target: MonitorTarget,
+    device_name: Option<&str>,
+    available: &[WindowsMonitorInfo],
+) -> Option<MonitorTarget> {
+    let valid: Vec<&WindowsMonitorInfo> = available
+        .iter()
+        .filter(|m| m.rect.2 > 0 && m.rect.3 > 0)
+        .collect();
+    let (cx, cy) = target.center();
+    let chosen = device_name
+        .and_then(|name| {
+            valid
+                .iter()
+                .copied()
+                .find(|m| m.device_name.eq_ignore_ascii_case(name))
+        })
+        .or_else(|| valid.iter().copied().find(|m| m.id == target.id))
+        .or_else(|| {
+            valid.iter().copied().find(|m| {
+                let (x, y, w, h) = m.rect;
+                i64::from(cx) >= i64::from(x)
+                    && i64::from(cy) >= i64::from(y)
+                    && i64::from(cx) < i64::from(x) + i64::from(w)
+                    && i64::from(cy) < i64::from(y) + i64::from(h)
+            })
+        })
+        .or_else(|| valid.iter().copied().find(|m| m.is_primary))
+        .or_else(|| valid.first().copied())?;
+    Some(MonitorTarget {
+        id: chosen.id,
+        offset: (chosen.rect.0, chosen.rect.1),
+        dimensions: (chosen.rect.2, chosen.rect.3),
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -334,32 +376,42 @@ pub(crate) fn gdi_cursor_draw_pos(
     Some((i32::try_from(local_x).ok()?, i32::try_from(local_y).ok()?))
 }
 
-/// Copy a possibly row-padded BGRA surface into a tightly-packed reusable `Vec<u8>`.
-pub(crate) fn copy_strided_bgra(
+/// Copy a row-padded BGRA8 or scRGB FP16 surface into a reusable BGRA8 buffer.
+fn copy_strided_bgra(
     src: &[u8],
     src_stride: usize,
     width: u32,
     height: u32,
     dst: &mut Vec<u8>,
+    hdr: Option<&hdr::SdrLookup>,
 ) -> Result<()> {
     ensure!(
         width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_CAPTURE_PIXELS,
         "Invalid capture dimensions: {width}x{height}"
     );
     let row_bytes = width as usize * 4;
+    let src_bytes = if hdr.is_some() {
+        row_bytes * 2
+    } else {
+        row_bytes
+    };
     ensure!(
-        src_stride >= row_bytes,
-        "Source stride {src_stride} smaller than row width {row_bytes}"
+        src_stride >= src_bytes,
+        "Source stride {src_stride} smaller than row width {src_bytes}"
     );
-    let min_src_len = (height as usize - 1) * src_stride + row_bytes;
+    let min_src_len = (height as usize - 1) * src_stride + src_bytes;
     ensure!(
         src.len() >= min_src_len,
-        "Source BGRA buffer too small: {} < {min_src_len}",
+        "Source desktop buffer too small: {} < {min_src_len}",
         src.len()
     );
     let total = row_bytes * height as usize;
     dst.resize(total, 0);
-    if src_stride == row_bytes {
+    if let Some(lut) = hdr {
+        for (src, dst) in src.chunks(src_stride).zip(dst.chunks_exact_mut(row_bytes)) {
+            lut.convert_row(&src[..src_bytes], dst);
+        }
+    } else if src_stride == row_bytes {
         dst.copy_from_slice(&src[..total]);
     } else {
         for y in 0..height as usize {
@@ -507,31 +559,80 @@ impl FrameEncoder {
         Ok(&mut self.rgb)
     }
 
-    pub(crate) fn encode_bgra(
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        self.rgb.dimensions()
+    }
+
+    fn finish_frame(
         &mut self,
-        src_bgra: &[u8],
-        src_stride: usize,
-        src_w: u32,
-        src_h: u32,
-        screen: Screen,
         banner: Option<&ActionBanner>,
-    ) -> Result<Vec<u8>> {
-        let cap = self.last_jpeg_len.max(64 * 1024);
-        let rgb = self.resample_bgra_to_rgb(
-            src_bgra,
-            src_stride,
-            src_w,
-            src_h,
-            screen.width,
-            screen.height,
-        )?;
-        if let Some(banner) = banner {
-            banner.blend_rgb(rgb);
+        encoding: FrameEncoding,
+    ) -> Result<VideoFrame> {
+        // Keep `self.rgb` pristine (banner-free) so static DXGI frames can reuse
+        // it cleanly without repeatedly stacking alpha-blended action banners.
+        let mut blended;
+        let rgb: &RgbImage = if let Some(banner) = banner {
+            blended = self.rgb.clone();
+            banner.blend_rgb(&mut blended);
+            &blended
+        } else {
+            &self.rgb
+        };
+        match encoding {
+            FrameEncoding::NativeRaw => VideoFrame::rgb24(
+                rgb.width(),
+                rgb.height(),
+                Bytes::copy_from_slice(rgb.as_raw()),
+            ),
+            FrameEncoding::Jpeg => {
+                let mut jpeg = Vec::with_capacity(self.last_jpeg_len.max(64 * 1024));
+                JpegEncoder::new_with_quality(&mut jpeg, 80).encode_image(rgb)?;
+                self.last_jpeg_len = jpeg.len();
+                Ok(VideoFrame::jpeg(jpeg))
+            }
         }
-        let mut jpeg = Vec::with_capacity(cap);
-        JpegEncoder::new_with_quality(&mut jpeg, 80).encode_image(rgb)?;
-        self.last_jpeg_len = jpeg.len();
-        Ok(jpeg)
+    }
+}
+
+/// Tracks whether `FrameEncoder::rgb` already contains the exact rendered pixels for
+/// the current DXGI desktop frame and cursor state so static `DXGI_ERROR_WAIT_TIMEOUT`
+/// ticks skip cursor compositing and bilinear resampling completely.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DxgiStaticFrameCache {
+    desktop_gen: u64,
+    cursor_gen: u64,
+    rendered_desktop_gen: u64,
+    rendered_cursor_gen: u64,
+    rendered_screen: (u32, u32),
+}
+
+impl DxgiStaticFrameCache {
+    pub(crate) fn mark_desktop_dirty(&mut self) {
+        self.desktop_gen = self.desktop_gen.wrapping_add(1).max(1);
+    }
+
+    pub(crate) fn mark_cursor_dirty(&mut self) {
+        self.cursor_gen = self.cursor_gen.wrapping_add(1);
+    }
+
+    pub(crate) fn invalidate_rendered(&mut self) {
+        self.rendered_screen = (0, 0);
+    }
+
+    pub(crate) fn can_reuse(&self, target_screen: (u32, u32), encoder_dims: (u32, u32)) -> bool {
+        self.desktop_gen > 0
+            && target_screen.0 > 0
+            && target_screen.1 > 0
+            && self.rendered_screen == target_screen
+            && encoder_dims == target_screen
+            && self.rendered_desktop_gen == self.desktop_gen
+            && self.rendered_cursor_gen == self.cursor_gen
+    }
+
+    pub(crate) fn mark_rendered(&mut self, target_screen: (u32, u32)) {
+        self.rendered_desktop_gen = self.desktop_gen;
+        self.rendered_cursor_gen = self.cursor_gen;
+        self.rendered_screen = target_screen;
     }
 }
 
@@ -574,7 +675,7 @@ mod platform {
     use std::{
         mem::{size_of, zeroed},
         ptr, slice,
-        time::Instant,
+        time::{Duration, Instant},
     };
 
     use anyhow::{Context, Result, anyhow, ensure};
@@ -595,7 +696,8 @@ mod platform {
                 Dxgi::{
                     Common::{
                         DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-                        DXGI_MODE_ROTATION_IDENTITY, DXGI_SAMPLE_DESC,
+                        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY,
+                        DXGI_SAMPLE_DESC,
                     },
                     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
                     DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_FOUND,
@@ -622,14 +724,22 @@ mod platform {
     };
 
     use super::{
-        CursorShape, CursorShapeKind, DxgiPolicy, FrameEncoder, MAX_CAPTURE_PIXELS, MonitorTarget,
-        OutputCandidate, composite_dxgi_cursor, copy_strided_bgra, gdi_cursor_draw_pos,
-        restore_patch, select_dxgi_output,
+        CursorShape, CursorShapeKind, DxgiPolicy, DxgiStaticFrameCache, FrameEncoder,
+        MAX_CAPTURE_PIXELS, MonitorTarget, OutputCandidate, composite_dxgi_cursor,
+        copy_strided_bgra, gdi_cursor_draw_pos, hdr, reconcile_monitor_target, restore_patch,
+        select_dxgi_output,
     };
     use crate::{
-        backend::capture::{ActionBanner, encode_rgba},
+        backend::capture::{ActionBanner, Monitor, resize_rgba_to_rgb},
+        frame::{FrameEncoding, VideoFrame},
         protocol::Screen,
     };
+
+    pub(crate) struct CapturedFrame {
+        pub(crate) frame: VideoFrame,
+        pub(crate) dimensions: (u32, u32),
+        pub(crate) offset: (i32, i32),
+    }
 
     enum DxgiError {
         AccessLost(anyhow::Error),
@@ -680,7 +790,7 @@ mod platform {
         }
     }
 
-    #[derive(Default)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
     struct CursorPos {
         x: i32,
         y: i32,
@@ -691,6 +801,9 @@ mod platform {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         duplication: IDXGIOutputDuplication,
+        desktop_offset: (i32, i32),
+        device_name: [u16; 32],
+        hdr_lut: Option<hdr::SdrLookup>,
         staging: Option<ID3D11Texture2D>,
         staging_dims: (u32, u32),
         staging_format: DXGI_FORMAT,
@@ -700,6 +813,8 @@ mod platform {
         cursor_pos: CursorPos,
         cursor_shape: Option<CursorShape>,
         cursor_shape_buf: Vec<u8>,
+        initial_cursor_seeded: bool,
+        frame_cache: DxgiStaticFrameCache,
         saved_patch: Vec<u8>,
     }
 
@@ -752,7 +867,8 @@ mod platform {
             let chosen_idx = select_dxgi_output(&candidates, target).ok_or_else(|| {
                 DxgiError::Permanent(anyhow!("No desktop-attached DXGI output found"))
             })?;
-            let (adapter, output, _) = &outputs[chosen_idx];
+            let (adapter, output, chosen_rect) = &outputs[chosen_idx];
+            let desktop_offset = (chosen_rect.left, chosen_rect.top);
 
             let feature_levels = [
                 D3D_FEATURE_LEVEL_11_0,
@@ -810,6 +926,11 @@ mod platform {
                 device,
                 context,
                 duplication,
+                desktop_offset,
+                device_name: unsafe { output.GetDesc() }
+                    .map(|d| d.DeviceName)
+                    .unwrap_or_default(),
+                hdr_lut: None,
                 staging: None,
                 staging_dims: (0, 0),
                 staging_format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -819,8 +940,66 @@ mod platform {
                 cursor_pos: CursorPos::default(),
                 cursor_shape: None,
                 cursor_shape_buf: Vec::new(),
+                initial_cursor_seeded: false,
+                frame_cache: DxgiStaticFrameCache::default(),
                 saved_patch: Vec::new(),
             })
+        }
+
+        fn invalidate_rgb_cache(&mut self) {
+            self.frame_cache.invalidate_rendered();
+        }
+
+        /// Seed the initial cursor position via GDI (`GetCursorInfo` + `GetIconInfo`)
+        /// once after DXGI startup when the pointer is stationary and Windows has not
+        /// emitted a mouse update or pointer shape yet. Any GDI error is safely ignored.
+        fn seed_initial_cursor_from_gdi(&mut self) {
+            if self.initial_cursor_seeded {
+                return;
+            }
+            self.initial_cursor_seeded = true;
+            if self.cursor_pos.visible || self.desktop_dims.0 == 0 || self.desktop_dims.1 == 0 {
+                return;
+            }
+            unsafe {
+                let mut ci: CURSORINFO = zeroed();
+                ci.cbSize = size_of::<CURSORINFO>() as u32;
+                if GetCursorInfo(&mut ci) == 0
+                    || (ci.flags & CURSOR_SHOWING) == 0
+                    || ci.hCursor.is_null()
+                {
+                    return;
+                }
+                let mut icon_info: ICONINFO = zeroed();
+                let hotspot = if GetIconInfo(ci.hCursor, &mut icon_info) != 0 {
+                    let hs = (icon_info.xHotspot as i32, icon_info.yHotspot as i32);
+                    if !icon_info.hbmMask.is_null() {
+                        DeleteObject(icon_info.hbmMask);
+                    }
+                    if !icon_info.hbmColor.is_null() {
+                        DeleteObject(icon_info.hbmColor);
+                    }
+                    hs
+                } else {
+                    (0, 0)
+                };
+                if let Some((local_x, local_y)) = gdi_cursor_draw_pos(
+                    (ci.ptScreenPos.x, ci.ptScreenPos.y),
+                    hotspot,
+                    self.desktop_offset,
+                    self.desktop_dims,
+                ) {
+                    let seeded = CursorPos {
+                        x: local_x,
+                        y: local_y,
+                        visible: true,
+                    };
+                    if seeded != self.cursor_pos {
+                        self.cursor_pos = seeded;
+                        self.frame_cache.mark_cursor_dirty();
+                    }
+                }
+            }
         }
 
         fn ensure_staging(
@@ -899,14 +1078,14 @@ mod platform {
                 pitch: info.Pitch,
                 data: self.cursor_shape_buf[..len].to_vec(),
             });
+            self.frame_cache.mark_cursor_dirty();
         }
 
         fn capture(
             &mut self,
             encoder: &mut FrameEncoder,
             screen: Screen,
-            banner: Option<&ActionBanner>,
-        ) -> std::result::Result<(Vec<u8>, (u32, u32)), DxgiError> {
+        ) -> std::result::Result<(u32, u32), DxgiError> {
             let max_attempts = if self.has_frame { 1 } else { 3 };
             let timeout_ms = if self.has_frame { 0 } else { 100 };
 
@@ -922,15 +1101,36 @@ mod platform {
                         let _release_guard = ReleaseFrameGuard(self.duplication.clone());
 
                         if frame_info.LastMouseUpdateTime != 0 {
-                            self.cursor_pos.visible = frame_info.PointerPosition.Visible.as_bool();
-                            self.cursor_pos.x = frame_info.PointerPosition.Position.x;
-                            self.cursor_pos.y = frame_info.PointerPosition.Position.y;
+                            let next_pos = CursorPos {
+                                visible: frame_info.PointerPosition.Visible.as_bool(),
+                                x: frame_info.PointerPosition.Position.x,
+                                y: frame_info.PointerPosition.Position.y,
+                            };
+                            if next_pos != self.cursor_pos {
+                                self.cursor_pos = next_pos;
+                                self.frame_cache.mark_cursor_dirty();
+                            }
+                            self.initial_cursor_seeded = true;
                         }
                         if frame_info.PointerShapeBufferSize > 0 {
                             self.update_pointer_shape(frame_info.PointerShapeBufferSize);
+                            self.initial_cursor_seeded = true;
                         }
 
-                        if frame_info.LastPresentTime != 0 || !self.has_frame {
+                        // On the very first AcquireNextFrame after DuplicateOutput, Windows often
+                        // delivers a pointer-only update (`LastPresentTime == 0`) with an
+                        // uninitialized all-black desktop texture. Wait for a real present before
+                        // marking `has_frame = true`, or let the caller fall back to GDI.
+                        if frame_info.LastPresentTime == 0 && !self.has_frame {
+                            if attempt + 1 == max_attempts {
+                                return Err(DxgiError::Transient(anyhow!(
+                                    "DXGI initial frame had no desktop present yet"
+                                )));
+                            }
+                            continue;
+                        }
+
+                        if frame_info.LastPresentTime != 0 {
                             let resource = resource.ok_or_else(|| {
                                 DxgiError::Transient(anyhow!("DXGI frame missing desktop resource"))
                             })?;
@@ -941,13 +1141,22 @@ mod platform {
                             })?;
                             let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
                             unsafe { tex.GetDesc(&mut tex_desc) };
-                            if tex_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
-                                && tex_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-                            {
-                                return Err(DxgiError::Permanent(anyhow!(
-                                    "Unsupported DXGI desktop format {:?}",
-                                    tex_desc.Format
-                                )));
+                            let is_hdr = match tex_desc.Format {
+                                DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+                                    false
+                                }
+                                DXGI_FORMAT_R16G16B16A16_FLOAT => true,
+                                _ => {
+                                    return Err(DxgiError::Permanent(anyhow!(
+                                        "Unsupported DXGI desktop format {:?}",
+                                        tex_desc.Format
+                                    )));
+                                }
+                            };
+                            if is_hdr && self.hdr_lut.is_none() {
+                                let white = hdr::sdr_white(&self.device_name).unwrap_or(1.0);
+                                println!("[WINDOWS] DXGI scRGB desktop, SDR white {white:.2}");
+                                self.hdr_lut = Some(hdr::SdrLookup::new(white));
                             }
 
                             let staging = self.ensure_staging(
@@ -999,15 +1208,30 @@ mod platform {
                                 tex_desc.Width,
                                 tex_desc.Height,
                                 &mut self.desktop_bgra,
+                                self.hdr_lut.as_ref().filter(|_| is_hdr),
                             )
                             .map_err(DxgiError::Transient)?;
+                            drop(_unmap_guard);
                             self.desktop_dims = (tex_desc.Width, tex_desc.Height);
                             self.has_frame = true;
+                            self.frame_cache.mark_desktop_dirty();
+                            if !self.initial_cursor_seeded && frame_info.PointerShapeBufferSize == 0
+                            {
+                                self.seed_initial_cursor_from_gdi();
+                            }
                         }
                         break;
                     }
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                         if self.has_frame {
+                            // Fast path: desktop, cursor, and target output size are all unchanged,
+                            // so `encoder.rgb` already holds the exact resampled pixels.
+                            if self.frame_cache.can_reuse(
+                                (screen.width, screen.height),
+                                encoder.dimensions(),
+                            ) {
+                                return Ok(self.desktop_dims);
+                            }
                             break;
                         }
                         if attempt + 1 == max_attempts {
@@ -1039,6 +1263,12 @@ mod platform {
             }
 
             let (w, h) = self.desktop_dims;
+            if self
+                .frame_cache
+                .can_reuse((screen.width, screen.height), encoder.dimensions())
+            {
+                return Ok((w, h));
+            }
             let stride = w as usize * 4;
             let saved = if self.cursor_pos.visible
                 && let Some(shape) = &self.cursor_shape
@@ -1056,15 +1286,25 @@ mod platform {
                 None
             };
 
-            let encoded = encoder
-                .encode_bgra(&self.desktop_bgra, stride, w, h, screen, banner)
+            let resized = encoder
+                .resample_bgra_to_rgb(
+                    &self.desktop_bgra,
+                    stride,
+                    w,
+                    h,
+                    screen.width,
+                    screen.height,
+                )
                 .map_err(DxgiError::Transient);
 
             if let Some(rect) = saved {
                 restore_patch(&mut self.desktop_bgra, w, rect, &self.saved_patch);
             }
 
-            Ok((encoded?, (w, h)))
+            resized?;
+            self.frame_cache
+                .mark_rendered((screen.width, screen.height));
+            Ok((w, h))
         }
     }
 
@@ -1235,8 +1475,7 @@ mod platform {
             target: MonitorTarget,
             encoder: &mut FrameEncoder,
             screen: Screen,
-            banner: Option<&ActionBanner>,
-        ) -> Result<(Vec<u8>, (u32, u32))> {
+        ) -> Result<()> {
             self.ensure_surface(target.dimensions)?;
             let (width, height) = target.dimensions;
             unsafe {
@@ -1280,9 +1519,15 @@ mod platform {
                 GdiFlush();
             }
             let bgra = unsafe { slice::from_raw_parts(self.bits, self.byte_len) };
-            let jpeg =
-                encoder.encode_bgra(bgra, width as usize * 4, width, height, screen, banner)?;
-            Ok((jpeg, target.dimensions))
+            encoder.resample_bgra_to_rgb(
+                bgra,
+                width as usize * 4,
+                width,
+                height,
+                screen.width,
+                screen.height,
+            )?;
+            Ok(())
         }
     }
 
@@ -1298,6 +1543,8 @@ mod platform {
     /// cleanly to persistent GDI (with cursor capture), and keeps `xcap` as a final safety net.
     pub(crate) struct WinCapturer {
         target: MonitorTarget,
+        device_name: Option<String>,
+        last_target_refresh: Option<Instant>,
         dxgi: Option<DxgiCapturer>,
         dxgi_policy: DxgiPolicy,
         gdi: GdiCapturer,
@@ -1305,15 +1552,35 @@ mod platform {
         active_backend: ActiveBackend,
     }
 
+    const GDI_TARGET_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
     impl WinCapturer {
-        pub(crate) fn new(target: MonitorTarget) -> Self {
+        pub(crate) fn new(target: MonitorTarget, device_name: Option<String>) -> Self {
             Self {
                 target,
+                device_name,
+                last_target_refresh: None,
                 dxgi: None,
                 dxgi_policy: DxgiPolicy::Active,
                 gdi: GdiCapturer::new(),
                 encoder: FrameEncoder::new(),
                 active_backend: ActiveBackend::None,
+            }
+        }
+
+        fn refresh_target(&mut self, now: Instant) {
+            self.last_target_refresh = Some(now);
+            if let Ok(monitors) = Monitor::list_windows_sync()
+                && let Some(updated) =
+                    reconcile_monitor_target(self.target, self.device_name.as_deref(), &monitors)
+            {
+                if updated.offset != self.target.offset
+                    || updated.dimensions != self.target.dimensions
+                {
+                    // Display geometry changed (e.g. unrotated or resized); allow retrying DXGI.
+                    self.dxgi_policy = DxgiPolicy::Active;
+                }
+                self.target = updated;
             }
         }
 
@@ -1336,15 +1603,13 @@ mod platform {
             }
         }
 
-        fn try_dxgi(
-            &mut self,
-            screen: Screen,
-            banner: Option<&ActionBanner>,
-            now: Instant,
-        ) -> std::result::Result<(Vec<u8>, (u32, u32)), anyhow::Error> {
+        fn try_dxgi(&mut self, screen: Screen, now: Instant) -> Result<(u32, u32)> {
             if self.dxgi.is_none() {
                 match DxgiCapturer::open(self.target) {
-                    Ok(capturer) => self.dxgi = Some(capturer),
+                    Ok(capturer) => {
+                        self.target.offset = capturer.desktop_offset;
+                        self.dxgi = Some(capturer);
+                    }
                     Err(DxgiError::Permanent(e)) => {
                         self.dxgi_policy.on_permanent_failure();
                         eprintln!(
@@ -1364,24 +1629,27 @@ mod platform {
                 .dxgi
                 .as_mut()
                 .expect("DXGI capturer initialized")
-                .capture(&mut self.encoder, screen, banner);
+                .capture(&mut self.encoder, screen);
 
             match result {
-                Ok(frame) => {
+                Ok(dimensions) => {
                     self.dxgi_policy.on_success();
-                    Ok(frame)
+                    Ok(dimensions)
                 }
                 Err(DxgiError::AccessLost(_)) => {
                     self.dxgi = None;
+                    // Refresh monitor bounds in case a resolution/layout change triggered ACCESS_LOST.
+                    self.refresh_target(now);
                     // Reopen once immediately to recover seamlessly from mode/focus transitions.
                     match DxgiCapturer::open(self.target) {
                         Ok(mut reopened) => {
-                            let retry = reopened.capture(&mut self.encoder, screen, banner);
+                            self.target.offset = reopened.desktop_offset;
+                            let retry = reopened.capture(&mut self.encoder, screen);
                             match retry {
-                                Ok(frame) => {
+                                Ok(dimensions) => {
                                     self.dxgi = Some(reopened);
                                     self.dxgi_policy.on_success();
-                                    Ok(frame)
+                                    Ok(dimensions)
                                 }
                                 Err(DxgiError::Permanent(e)) => {
                                     self.dxgi_policy.on_permanent_failure();
@@ -1418,11 +1686,7 @@ mod platform {
             }
         }
 
-        fn capture_xcap_fallback(
-            &self,
-            screen: Screen,
-            banner: Option<&ActionBanner>,
-        ) -> Result<(Vec<u8>, (u32, u32))> {
+        fn capture_xcap_fallback(&mut self, screen: Screen) -> Result<()> {
             let (cx, cy) = self.target.center();
             let id = self.target.id;
             let xcap_monitor = xcap::Monitor::from_point(cx, cy)
@@ -1441,40 +1705,102 @@ mod platform {
                 .capture_image()
                 .context("xcap monitor capture failed")?;
             let dims = image.dimensions();
-            let jpeg = encode_rgba(image, screen, None, banner)?;
-            Ok((jpeg, dims))
+            if let (Ok(mx), Ok(my)) = (xcap_monitor.x(), xcap_monitor.y()) {
+                self.target.offset = (mx, my);
+            }
+            self.target.dimensions = dims;
+            self.encoder.rgb = resize_rgba_to_rgb(&image, screen)?;
+            Ok(())
         }
 
-        pub(crate) fn capture_jpeg(
+        pub(crate) fn capture_frame(
             &mut self,
             screen: Screen,
             banner: Option<&ActionBanner>,
-        ) -> Result<(Vec<u8>, (u32, u32))> {
+            encoding: FrameEncoding,
+        ) -> Result<CapturedFrame> {
+            self.capture_rgb(screen)?;
+            Ok(CapturedFrame {
+                frame: self.encoder.finish_frame(banner, encoding)?,
+                dimensions: self.target.dimensions,
+                offset: self.target.offset,
+            })
+        }
+
+        /// Tiles can have odd dimensions. Borrow their scaled RGB buffers
+        /// directly and encode only the final even-sized desktop.
+        pub(crate) fn capture_tile(
+            &mut self,
+            screen: Screen,
+            rect: (i32, i32, u32, u32),
+        ) -> Result<&image::RgbImage> {
+            let (x, y, w, h) = rect;
+            // A disconnected output must never be replaced with a duplicate of
+            // the primary display at the old monitor's pointer coordinates.
+            let (cx, cy) = (
+                x.saturating_add((w / 2) as i32),
+                y.saturating_add((h / 2) as i32),
+            );
+            let live = xcap::Monitor::from_point(cx, cy)?;
+            if let Some(name) = &self.device_name {
+                ensure!(
+                    live.name()?.eq_ignore_ascii_case(name),
+                    "Display {name} moved or disconnected"
+                );
+            }
+            if self.target.offset != (x, y) || self.target.dimensions != (w, h) {
+                self.dxgi = None;
+                self.target = MonitorTarget {
+                    id: live.id()?,
+                    offset: (x, y),
+                    dimensions: (w, h),
+                };
+                self.last_target_refresh = None;
+            }
+            self.capture_rgb(screen)?;
+            ensure!(
+                self.target.offset == (x, y) && self.target.dimensions == (w, h),
+                "Windows monitor layout changed"
+            );
+            Ok(&self.encoder.rgb)
+        }
+
+        fn capture_rgb(&mut self, screen: Screen) -> Result<()> {
             let now = Instant::now();
             let mut dxgi_err = None;
             if self.dxgi_policy.should_try_dxgi(now) {
-                match self.try_dxgi(screen, banner, now) {
-                    Ok(frame) => {
-                        self.target.dimensions = frame.1;
+                match self.try_dxgi(screen, now) {
+                    Ok(dimensions) => {
+                        self.target.dimensions = dimensions;
                         self.note_backend(ActiveBackend::Dxgi);
-                        return Ok(frame);
+                        return Ok(());
                     }
                     Err(e) => dxgi_err = Some(e),
                 }
             }
 
-            match self
-                .gdi
-                .capture(self.target, &mut self.encoder, screen, banner)
+            if self
+                .last_target_refresh
+                .is_none_or(|t| now.duration_since(t) >= GDI_TARGET_REFRESH_INTERVAL)
             {
-                Ok(frame) => {
+                self.refresh_target(now);
+            }
+
+            match self.gdi.capture(self.target, &mut self.encoder, screen) {
+                Ok(()) => {
+                    if let Some(dxgi) = self.dxgi.as_mut() {
+                        dxgi.invalidate_rgb_cache();
+                    }
                     self.note_backend(ActiveBackend::Gdi);
-                    Ok(frame)
+                    Ok(())
                 }
-                Err(gdi_err) => match self.capture_xcap_fallback(screen, banner) {
-                    Ok(frame) => {
+                Err(gdi_err) => match self.capture_xcap_fallback(screen) {
+                    Ok(()) => {
+                        if let Some(dxgi) = self.dxgi.as_mut() {
+                            dxgi.invalidate_rgb_cache();
+                        }
                         self.note_backend(ActiveBackend::Xcap);
-                        Ok(frame)
+                        Ok(())
                     }
                     Err(xcap_err) => {
                         if let Some(dxgi_err) = dxgi_err {
@@ -1490,6 +1816,62 @@ mod platform {
                 },
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop, captures frames in memory only"]
+    fn windows_desktop_capture_smoke() -> Result<()> {
+        use crate::backend::capture::scale_screen;
+        use crate::frame::RawPixelFormat;
+        use windows_sys::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+
+        // Rust runs this test on its own thread, without the binary's DPI setup.
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let monitors = Monitor::list_windows_sync()?;
+        ensure!(!monitors.is_empty(), "No active Windows monitors");
+        for monitor in monitors {
+            let (x, y, w, h) = monitor.rect;
+            let screen = scale_screen(w, h)?;
+            let target = MonitorTarget {
+                id: monitor.id,
+                offset: (x, y),
+                dimensions: (w, h),
+            };
+            let mut capture = WinCapturer::new(target, Some(monitor.device_name));
+            for force_gdi in [false, true] {
+                if force_gdi {
+                    capture.dxgi = None;
+                    capture.dxgi_policy = DxgiPolicy::PermanentFallback;
+                }
+                let raw = capture.capture_frame(screen, None, FrameEncoding::NativeRaw)?;
+                assert_eq!(raw.offset, target.offset);
+                assert_eq!(raw.dimensions, target.dimensions);
+                let VideoFrame::Raw {
+                    format,
+                    width,
+                    height,
+                    data,
+                } = raw.frame
+                else {
+                    anyhow::bail!("Native capture returned JPEG");
+                };
+                assert_eq!(format, RawPixelFormat::Rgb24);
+                assert_eq!((width, height), (screen.width, screen.height));
+                assert_eq!(data.len(), format.payload_len(width, height)?);
+                let jpeg = capture.capture_frame(screen, None, FrameEncoding::Jpeg)?;
+                let VideoFrame::Jpeg(bytes) = jpeg.frame else {
+                    anyhow::bail!("JPEG capture returned raw pixels");
+                };
+                let decoded = image::load_from_memory(&bytes)?;
+                assert_eq!((decoded.width(), decoded.height()), (width, height));
+                if force_gdi {
+                    assert!(capture.active_backend == ActiveBackend::Gdi);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1713,11 +2095,37 @@ mod tests {
             7, 8, 9, 255, 10, 11, 12, 255, 88, 88, 88, 88, // row 1 + padding
         ];
         let mut dst = Vec::new();
-        copy_strided_bgra(&src, 12, 2, 2, &mut dst)?;
+        copy_strided_bgra(&src, 12, 2, 2, &mut dst, None)?;
         assert_eq!(
             dst,
             vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn hdr_desktop_respects_sdr_white_channels_stride_and_clipping() -> Result<()> {
+        let lut = hdr::SdrLookup::new(2.0);
+        let src: Vec<u8> = [
+            2.0,
+            1.0,
+            0.0,
+            1.0, // white red, half green, no blue
+            0.0,
+            0.0, // padding
+            -0.5,
+            f32::NAN,
+            4.0,
+            0.0,
+        ]
+        .into_iter()
+        .flat_map(|v| half::f16::from_f32(v).to_le_bytes())
+        .collect();
+        let mut dst = Vec::new();
+        copy_strided_bgra(&src, 12, 1, 2, &mut dst, Some(&lut))?;
+        assert_eq!(dst, [0, 188, 255, 255, 255, 0, 0, 255]);
+        assert!(copy_strided_bgra(&src, 4, 1, 2, &mut dst, Some(&lut)).is_err());
+        assert!(copy_strided_bgra(&src[..19], 12, 1, 2, &mut dst, Some(&lut)).is_err());
         Ok(())
     }
 
@@ -1745,7 +2153,10 @@ mod tests {
         assert_eq!(same.get_pixel(10, 10).0, [240, 120, 20]);
 
         // Bilinear resized path preserves solid color and produces valid JPEG.
-        let jpeg = encoder.encode_bgra(&bgra, stride, src_w, src_h, screen, None)?;
+        encoder.resample_bgra_to_rgb(&bgra, stride, src_w, src_h, screen.width, screen.height)?;
+        let VideoFrame::Jpeg(jpeg) = encoder.finish_frame(None, FrameEncoding::Jpeg)? else {
+            panic!("Expected JPEG");
+        };
         assert!(jpeg.starts_with(&[0xff, 0xd8]));
         let decoded = image::load_from_memory(&jpeg)?.into_rgb8();
         assert_eq!(decoded.dimensions(), (screen.width, screen.height));
@@ -1788,5 +2199,139 @@ mod tests {
 
         policy.on_permanent_failure();
         assert!(!policy.should_try_dxgi(t0 + Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn frame_encoder_emits_native_raw_rgb_without_jpeg_roundtrip() -> Result<()> {
+        let mut encoder = FrameEncoder::new();
+        let screen = scale_screen(640, 360)?;
+        let (src_w, src_h) = (640u32, 360u32);
+        let stride = src_w as usize * 4;
+        let mut bgra = vec![0u8; stride * src_h as usize];
+        for px in bgra.as_chunks_mut::<4>().0 {
+            *px = [30, 140, 250, 255]; // B=30, G=140, R=250
+        }
+
+        encoder.resample_bgra_to_rgb(&bgra, stride, src_w, src_h, screen.width, screen.height)?;
+        let frame = encoder.finish_frame(None, FrameEncoding::NativeRaw)?;
+        match frame {
+            VideoFrame::Raw {
+                format: crate::frame::RawPixelFormat::Rgb24,
+                width,
+                height,
+                data,
+            } => {
+                assert_eq!((width, height), (screen.width, screen.height));
+                assert_eq!(data.len(), (width * height * 3) as usize);
+                // Exact RGB without JPEG lossy compression.
+                assert_eq!(&data[0..3], &[250, 140, 30]);
+            }
+            other => panic!("expected Raw Rgb24 frame, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_monitor_target_tracks_device_resize_and_disconnect() {
+        let original = MonitorTarget {
+            id: 102,
+            offset: (-1920, 0),
+            dimensions: (1920, 1080),
+        };
+        let moved_and_resized = vec![
+            WindowsMonitorInfo {
+                index: 1,
+                id: 101,
+                device_name: r"\\.\DISPLAY1".into(),
+                friendly_name: "Primary".into(),
+                rect: (0, 0, 3840, 2160),
+                scale_percent: 150,
+                is_primary: true,
+            },
+            WindowsMonitorInfo {
+                index: 2,
+                id: 202,
+                device_name: r"\\.\DISPLAY2".into(),
+                friendly_name: "Secondary".into(),
+                rect: (-2560, 360, 2560, 1440),
+                scale_percent: 125,
+                is_primary: false,
+            },
+        ];
+
+        // Matches by device name even when HMONITOR id and rect both changed.
+        let updated =
+            reconcile_monitor_target(original, Some(r"\\.\DISPLAY2"), &moved_and_resized).unwrap();
+        assert_eq!(
+            updated,
+            MonitorTarget {
+                id: 202,
+                offset: (-2560, 360),
+                dimensions: (2560, 1440),
+            }
+        );
+
+        // Falls back to primary if the tracked display is disconnected.
+        let primary_only = vec![moved_and_resized[0].clone()];
+        let fallback =
+            reconcile_monitor_target(original, Some(r"\\.\DISPLAY2"), &primary_only).unwrap();
+        assert_eq!(
+            fallback,
+            MonitorTarget {
+                id: 101,
+                offset: (0, 0),
+                dimensions: (3840, 2160),
+            }
+        );
+    }
+
+    #[test]
+    fn dxgi_static_frame_cache_reuses_unchanged_rgb_and_invalidates_on_any_change() {
+        let mut cache = DxgiStaticFrameCache::default();
+        assert!(!cache.can_reuse((1280, 720), (1280, 720)));
+
+        cache.mark_desktop_dirty();
+        assert!(!cache.can_reuse((1280, 720), (1280, 720)));
+
+        cache.mark_rendered((1280, 720));
+        assert!(cache.can_reuse((1280, 720), (1280, 720)));
+        // Target screen or encoder buffer size mismatch invalidates reuse.
+        assert!(!cache.can_reuse((720, 1280), (1280, 720)));
+        assert!(!cache.can_reuse((1280, 720), (640, 360)));
+
+        // Cursor change forces re-composite/resample until marked rendered again.
+        cache.mark_cursor_dirty();
+        assert!(!cache.can_reuse((1280, 720), (1280, 720)));
+        cache.mark_rendered((1280, 720));
+        assert!(cache.can_reuse((1280, 720), (1280, 720)));
+
+        // New desktop present or fallback backend write invalidates reuse.
+        cache.mark_desktop_dirty();
+        assert!(!cache.can_reuse((1280, 720), (1280, 720)));
+        cache.mark_rendered((1280, 720));
+        cache.invalidate_rendered();
+        assert!(!cache.can_reuse((1280, 720), (1280, 720)));
+    }
+
+    #[test]
+    fn frame_encoder_keeps_rgb_buffer_pristine_when_blending_banner() -> Result<()> {
+        let mut encoder = FrameEncoder::new();
+        let (w, h) = (320u32, 180u32);
+        let stride = w as usize * 4;
+        let mut bgra = vec![0u8; stride * h as usize];
+        for px in bgra.as_chunks_mut::<4>().0 {
+            *px = [10, 20, 30, 255]; // B=10, G=20, R=30
+        }
+        encoder.resample_bgra_to_rgb(&bgra, stride, w, h, w, h)?;
+        let banner = ActionBanner::new("点击保存", "cyan").expect("valid action banner");
+        let _with_banner = encoder.finish_frame(Some(&banner), FrameEncoding::NativeRaw)?;
+        let VideoFrame::Raw { data, .. } =
+            encoder.finish_frame(None, FrameEncoding::NativeRaw)?
+        else {
+            panic!("expected Raw frame");
+        };
+        // Every pixel remains the original pristine RGB [30, 20, 10] after banner blend.
+        assert!(data.as_chunks::<3>().0.iter().all(|px| px == &[30, 20, 10]));
+        Ok(())
     }
 }

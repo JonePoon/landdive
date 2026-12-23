@@ -328,6 +328,15 @@ async function stats(s) {
   if (current !== s) return;
   let rx = 0, energy = 0, tx = 0, frames = 0, micEnergy = 0;
   report.forEach(r => {
+    // Report the negotiated protocol, never ICE addresses or credentials.
+    if (r.type === 'transport' && r.selectedCandidatePairId) {
+      const pair = report.get(r.selectedCandidatePairId);
+      const protocol = pair && report.get(pair.localCandidateId)?.protocol;
+      if ((protocol === 'tcp' || protocol === 'udp') && protocol !== s.protocol) {
+        s.protocol = protocol;
+        uiLog('[RTC] Selected transport: ' + protocol);
+      }
+    }
     if (r.type === 'media-source' && r.kind === 'audio') {
       micEnergy += r.totalAudioEnergy || 0;
     } else if (r.type === 'inbound-rtp' && r.kind === 'audio') {
@@ -526,7 +535,7 @@ async function connect(s) {
 function start() {
   if (current) return;
   ++overlayRevision;
-  const id = crypto.randomUUID();
+  const id = /^#peer=[0-9a-f-]{36}$/i.test(location.hash) ? location.hash.slice(6) : crypto.randomUUID();
   const s = current = {
     id, ws:new WebSocket('ws://' + location.host + '/ws?id=' + id), abort:new AbortController(),
     tracks:[], timers:[], lastEvent:Date.now(), statsTick:0

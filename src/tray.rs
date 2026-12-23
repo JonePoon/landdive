@@ -1,4 +1,4 @@
-//! Cross-platform system tray icon and menu for `freefall --bar`.
+//! Cross-platform system tray icon and menu for `landdive --bar`.
 //!
 //! - On Linux: uses StatusNotifierItem + D-Bus menu via `ksni` (pure Rust over
 //!   D-Bus, no GTK3 or `libayatana-appindicator` runtime dependency), degrading
@@ -12,6 +12,7 @@ use tokio::runtime::Handle;
 
 #[cfg(any(target_os = "linux", test))]
 use crate::brand;
+use crate::llm::AgentMode;
 use crate::session::ConnectionState;
 
 /// User action triggered from the system tray icon or menu.
@@ -25,9 +26,15 @@ pub enum TrayCommand {
     HideBar,
     /// Start a session if disconnected, or stop/cancel the active session.
     ToggleSession,
+    /// Clear desktop overlay annotations without interrupting the active session.
+    ClearOverlay,
+    /// Switch the LLM agent execution mode (`Drive` / `Guide` / `Dry-run`).
+    SetAgentMode(AgentMode),
     /// Toggle local always-listening wake-word mode.
     ToggleWakeWord,
-    /// Quit Freefall completely (bypassing close-to-tray).
+    /// Open update controls or check GitHub Releases for a newer version.
+    CheckForUpdates,
+    /// Quit Landdive completely (bypassing close-to-tray).
     Quit,
 }
 
@@ -38,6 +45,9 @@ pub struct TrayState {
     pub connection: ConnectionState,
     pub wake_word: bool,
     pub wake_ready: bool,
+    pub wake_available: bool,
+    pub update_available: bool,
+    pub agent_mode: AgentMode,
 }
 
 impl Default for TrayState {
@@ -47,52 +57,74 @@ impl Default for TrayState {
             connection: ConnectionState::Disconnected,
             wake_word: false,
             wake_ready: false,
+            wake_available: true,
+            update_available: false,
+            agent_mode: AgentMode::Drive,
         }
+    }
+}
+
+pub const CLEAR_OVERLAY_LABEL: &str = "清空桌面标注";
+pub const AGENT_MODE_SUBMENU_LABEL: &str = "切换运行模式";
+
+pub fn agent_mode_menu_label(mode: AgentMode) -> &'static str {
+    match mode {
+        AgentMode::Drive => "自动执行 (Drive)",
+        AgentMode::Guide => "视觉引导 (Guide)",
+        AgentMode::DryRun => "演练预览 (Dry-run)",
+    }
+}
+
+pub fn update_label(update_available: bool) -> &'static str {
+    if update_available {
+        "发现新版本…"
+    } else {
+        "检查更新"
     }
 }
 
 pub fn visibility_label(bar_visible: bool) -> &'static str {
     if bar_visible {
-        "Hide control bar"
+        "隐藏控制栏"
     } else {
-        "Show control bar"
+        "显示控制栏"
     }
 }
 
 pub fn session_label(connection: ConnectionState) -> &'static str {
     match connection {
-        ConnectionState::Disconnected => "Connect",
-        ConnectionState::Connecting => "Cancel connection",
-        ConnectionState::Connected => "Stop session",
-        ConnectionState::Demo => "Stop overlay preview",
+        ConnectionState::Disconnected => "开始任务",
+        ConnectionState::Connecting => "取消连接",
+        ConnectionState::Connected => "停止任务",
+        ConnectionState::Demo => "停止画布预览",
     }
 }
 
 pub fn wake_label(wake_word: bool, wake_ready: bool) -> &'static str {
     if wake_word && !wake_ready {
-        "Wake-word listening (starting…)"
+        "语音唤醒监听（启动中…）"
     } else {
-        "Wake-word listening"
+        "语音唤醒监听"
     }
 }
 
 pub fn tooltip_text(state: TrayState) -> String {
     let base = match state.connection {
-        ConnectionState::Connected => "Landdive — Connected",
-        ConnectionState::Connecting => "Landdive — Connecting…",
-        ConnectionState::Demo => "Landdive — Overlay preview",
+        ConnectionState::Connected => "Landdive — 运行中",
+        ConnectionState::Connecting => "Landdive — 正在连接…",
+        ConnectionState::Demo => "Landdive — 透明画布预览",
         ConnectionState::Disconnected => {
-            if state.wake_word {
+            if state.wake_available && state.wake_word {
                 if state.wake_ready {
-                    return "Landdive — Listening for wake word".to_owned();
+                    return "Landdive — 正在监听唤醒词".to_owned();
                 }
-                return "Landdive — Starting wake word…".to_owned();
+                return "Landdive — 正在启动唤醒词…".to_owned();
             }
             return "Landdive".to_owned();
         }
     };
-    if state.wake_word {
-        format!("{base} (Wake-word on)")
+    if state.wake_available && state.wake_word {
+        format!("{base}（唤醒词已开启）")
     } else {
         base.to_owned()
     }
@@ -241,9 +273,11 @@ mod linux_impl {
     use tokio::runtime::Handle;
 
     use super::{
-        TrayCommand, TrayState, decode_brand_argb_icons, session_label, tooltip_text,
-        visibility_label, wake_label,
+        CLEAR_OVERLAY_LABEL, TrayCommand, TrayState, agent_mode_menu_label,
+        decode_brand_argb_icons, session_label, tooltip_text, update_label, visibility_label,
+        wake_label,
     };
+    use crate::llm::AgentMode;
 
     struct LinuxTrayItem {
         state: TrayState,
@@ -288,7 +322,7 @@ mod linux_impl {
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
             let hide_on_click = self.state.bar_visible;
-            vec![
+            let mut items: Vec<MenuItem<Self>> = vec![
                 StandardItem {
                     label: visibility_label(self.state.bar_visible).to_owned(),
                     activate: Box::new(move |this: &mut Self| {
@@ -310,25 +344,69 @@ mod linux_impl {
                     ..Default::default()
                 }
                 .into(),
-                CheckmarkItem {
-                    label: wake_label(self.state.wake_word, self.state.wake_ready).to_owned(),
-                    checked: self.state.wake_word,
+                StandardItem {
+                    label: CLEAR_OVERLAY_LABEL.to_owned(),
                     activate: Box::new(|this: &mut Self| {
-                        (this.on_command)(TrayCommand::ToggleWakeWord);
+                        (this.on_command)(TrayCommand::ClearOverlay);
                     }),
                     ..Default::default()
                 }
                 .into(),
-                MenuItem::Separator,
+            ];
+            if self.state.wake_available {
+                items.push(
+                    CheckmarkItem {
+                        label: wake_label(self.state.wake_word, self.state.wake_ready).to_owned(),
+                        checked: self.state.wake_word,
+                        activate: Box::new(|this: &mut Self| {
+                            (this.on_command)(TrayCommand::ToggleWakeWord);
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            items.push(MenuItem::Separator);
+            for mode in [AgentMode::Drive, AgentMode::Guide, AgentMode::DryRun] {
+                let prefix = if self.state.agent_mode == mode {
+                    "✓ "
+                } else {
+                    "   "
+                };
+                items.push(
+                    StandardItem {
+                        label: format!("{prefix}{}", agent_mode_menu_label(mode)),
+                        activate: Box::new(move |this: &mut Self| {
+                            (this.on_command)(TrayCommand::SetAgentMode(mode));
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            items.push(MenuItem::Separator);
+            items.push(
                 StandardItem {
-                    label: "Quit Landdive".to_owned(),
+                    label: update_label(self.state.update_available).to_owned(),
+                    activate: Box::new(|this: &mut Self| {
+                        (this.on_command)(TrayCommand::CheckForUpdates);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(MenuItem::Separator);
+            items.push(
+                StandardItem {
+                    label: "退出 Landdive".to_owned(),
                     activate: Box::new(|this: &mut Self| {
                         (this.on_command)(TrayCommand::Quit);
                     }),
                     ..Default::default()
                 }
                 .into(),
-            ]
+            );
+            items
         }
 
         fn watcher_online(&self) {
@@ -341,6 +419,20 @@ mod linux_impl {
             // Keep listening so the icon appears automatically if a panel/watcher starts later.
             true
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn menu_has_wake_item(state: TrayState) -> bool {
+        let item = LinuxTrayItem {
+            state,
+            icons: Vec::new(),
+            on_command: Arc::new(|_| {}),
+            online: Arc::new(AtomicBool::new(false)),
+            offline_seen: Arc::new(AtomicBool::new(false)),
+        };
+        item.menu()
+            .iter()
+            .any(|entry| matches!(entry, MenuItem::Checkmark(_)))
     }
 
     pub(super) struct LinuxTray {
@@ -470,7 +562,7 @@ mod windows_impl {
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
         DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW,
         GetSystemMetrics, GetWindowLongPtrW, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
-        LoadIconW, LoadImageW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+        LoadIconW, LoadImageW, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
         PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
         SM_CYSMICON, SetForegroundWindow, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD,
         TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
@@ -478,18 +570,45 @@ mod windows_impl {
     };
 
     use super::{
-        TrayCommand, TrayState, session_label, tooltip_text, visibility_label, wake_label,
+        AGENT_MODE_SUBMENU_LABEL, CLEAR_OVERLAY_LABEL, TrayCommand, TrayState,
+        agent_mode_menu_label, session_label, tooltip_text, update_label, visibility_label,
+        wake_label,
     };
+    use crate::llm::AgentMode;
 
     const TRAY_ICON_ID: u32 = 1;
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
     const WM_TRAY_UPDATE: u32 = WM_APP + 2;
     const WM_TRAY_SHUTDOWN: u32 = WM_APP + 3;
 
-    const MENU_TOGGLE_VISIBLE: usize = 1001;
-    const MENU_TOGGLE_SESSION: usize = 1002;
-    const MENU_TOGGLE_WAKE: usize = 1003;
-    const MENU_QUIT: usize = 1004;
+    pub(super) const MENU_TOGGLE_VISIBLE: usize = 1001;
+    pub(super) const MENU_TOGGLE_SESSION: usize = 1002;
+    pub(super) const MENU_TOGGLE_WAKE: usize = 1003;
+    pub(super) const MENU_CHECK_UPDATES: usize = 1004;
+    pub(super) const MENU_QUIT: usize = 1005;
+    pub(super) const MENU_CLEAR_OVERLAY: usize = 1006;
+    pub(super) const MENU_MODE_DRIVE: usize = 1007;
+    pub(super) const MENU_MODE_GUIDE: usize = 1008;
+    pub(super) const MENU_MODE_DRY_RUN: usize = 1009;
+
+    pub(super) fn menu_id_to_command(selected: usize, state: TrayState) -> Option<TrayCommand> {
+        match selected {
+            MENU_TOGGLE_VISIBLE => Some(if state.bar_visible {
+                TrayCommand::HideBar
+            } else {
+                TrayCommand::ShowBar
+            }),
+            MENU_TOGGLE_SESSION => Some(TrayCommand::ToggleSession),
+            MENU_CLEAR_OVERLAY => Some(TrayCommand::ClearOverlay),
+            MENU_MODE_DRIVE => Some(TrayCommand::SetAgentMode(AgentMode::Drive)),
+            MENU_MODE_GUIDE => Some(TrayCommand::SetAgentMode(AgentMode::Guide)),
+            MENU_MODE_DRY_RUN => Some(TrayCommand::SetAgentMode(AgentMode::DryRun)),
+            MENU_TOGGLE_WAKE if state.wake_available => Some(TrayCommand::ToggleWakeWord),
+            MENU_CHECK_UPDATES => Some(TrayCommand::CheckForUpdates),
+            MENU_QUIT => Some(TrayCommand::Quit),
+            _ => None,
+        }
+    }
 
     #[derive(Clone, Copy)]
     struct SendHwnd(HWND);
@@ -523,7 +642,7 @@ mod windows_impl {
             let (ready_tx, ready_rx) = mpsc::sync_channel::<Option<SendHwnd>>(1);
 
             let thread = std::thread::Builder::new()
-                .name("freefall-tray".to_owned())
+                .name(crate::brand::TRAY_THREAD_NAME.to_owned())
                 .spawn(move || {
                     run_tray_thread(thread_state, on_command, ready_tx);
                 })
@@ -586,7 +705,7 @@ mod windows_impl {
         unsafe {
             let cx = GetSystemMetrics(SM_CXSMICON).max(16);
             let cy = GetSystemMetrics(SM_CYSMICON).max(16);
-            // Resource ID 1 is embedded by build.rs from packaging/freefall.rc (MAKEINTRESOURCEW(1)).
+            // Resource ID 1 is embedded by build.rs from packaging/landdive.rc (MAKEINTRESOURCEW(1)).
             let icon = LoadImageW(
                 hinstance,
                 std::ptr::without_provenance(1),
@@ -704,8 +823,30 @@ mod windows_impl {
 
         let vis_label = to_wide(visibility_label(state.bar_visible));
         let sess_label = to_wide(session_label(state.connection));
-        let wake_lbl = to_wide(wake_label(state.wake_word, state.wake_ready));
-        let quit_label = to_wide("Quit Landdive");
+        let clear_label = to_wide(CLEAR_OVERLAY_LABEL);
+        let mode_submenu_label = to_wide(AGENT_MODE_SUBMENU_LABEL);
+        let mode_entries = [
+            (
+                MENU_MODE_DRIVE,
+                AgentMode::Drive,
+                to_wide(agent_mode_menu_label(AgentMode::Drive)),
+            ),
+            (
+                MENU_MODE_GUIDE,
+                AgentMode::Guide,
+                to_wide(agent_mode_menu_label(AgentMode::Guide)),
+            ),
+            (
+                MENU_MODE_DRY_RUN,
+                AgentMode::DryRun,
+                to_wide(agent_mode_menu_label(AgentMode::DryRun)),
+            ),
+        ];
+        let wake_lbl = state
+            .wake_available
+            .then(|| to_wide(wake_label(state.wake_word, state.wake_ready)));
+        let update_lbl = to_wide(update_label(state.update_available));
+        let quit_label = to_wide("退出 Landdive");
         let wake_flags = MF_STRING
             | if state.wake_word {
                 MF_CHECKED
@@ -716,7 +857,41 @@ mod windows_impl {
         unsafe {
             let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_VISIBLE, vis_label.as_ptr());
             let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_SESSION, sess_label.as_ptr());
-            let _ = AppendMenuW(menu, wake_flags, MENU_TOGGLE_WAKE, wake_lbl.as_ptr());
+            let _ = AppendMenuW(menu, MF_STRING, MENU_CLEAR_OVERLAY, clear_label.as_ptr());
+            if let Some(wake_lbl) = &wake_lbl {
+                let _ = AppendMenuW(menu, wake_flags, MENU_TOGGLE_WAKE, wake_lbl.as_ptr());
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let mode_menu = CreatePopupMenu();
+            if !mode_menu.is_null() {
+                for (id, mode, label) in &mode_entries {
+                    let flags = MF_STRING
+                        | if state.agent_mode == *mode {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
+                        };
+                    let _ = AppendMenuW(mode_menu, flags, *id, label.as_ptr());
+                }
+                let _ = AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    mode_menu as usize,
+                    mode_submenu_label.as_ptr(),
+                );
+            } else {
+                for (id, mode, label) in &mode_entries {
+                    let flags = MF_STRING
+                        | if state.agent_mode == *mode {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
+                        };
+                    let _ = AppendMenuW(menu, flags, *id, label.as_ptr());
+                }
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let _ = AppendMenuW(menu, MF_STRING, MENU_CHECK_UPDATES, update_lbl.as_ptr());
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
             let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, quit_label.as_ptr());
 
@@ -735,18 +910,7 @@ mod windows_impl {
             let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
             let _ = DestroyMenu(menu);
 
-            let cmd = match selected {
-                MENU_TOGGLE_VISIBLE => Some(if state.bar_visible {
-                    TrayCommand::HideBar
-                } else {
-                    TrayCommand::ShowBar
-                }),
-                MENU_TOGGLE_SESSION => Some(TrayCommand::ToggleSession),
-                MENU_TOGGLE_WAKE => Some(TrayCommand::ToggleWakeWord),
-                MENU_QUIT => Some(TrayCommand::Quit),
-                _ => None,
-            };
-            if let Some(cmd) = cmd {
+            if let Some(cmd) = menu_id_to_command(selected, state) {
                 (ctx.on_command)(cmd);
             }
         }
@@ -832,35 +996,58 @@ mod tests {
 
     #[test]
     fn menu_labels_and_tooltips_reflect_state() {
-        assert_eq!(visibility_label(true), "Hide control bar");
-        assert_eq!(visibility_label(false), "Show control bar");
+        assert_eq!(visibility_label(true), "隐藏控制栏");
+        assert_eq!(visibility_label(false), "显示控制栏");
 
-        assert_eq!(session_label(ConnectionState::Disconnected), "Connect");
-        assert_eq!(
-            session_label(ConnectionState::Connecting),
-            "Cancel connection"
-        );
-        assert_eq!(session_label(ConnectionState::Connected), "Stop session");
-        assert_eq!(session_label(ConnectionState::Demo), "Stop overlay preview");
+        assert_eq!(session_label(ConnectionState::Disconnected), "开始任务");
+        assert_eq!(session_label(ConnectionState::Connecting), "取消连接");
+        assert_eq!(session_label(ConnectionState::Connected), "停止任务");
+        assert_eq!(session_label(ConnectionState::Demo), "停止画布预览");
 
-        assert_eq!(wake_label(false, false), "Wake-word listening");
-        assert_eq!(wake_label(true, false), "Wake-word listening (starting…)");
-        assert_eq!(wake_label(true, true), "Wake-word listening");
+        assert_eq!(wake_label(false, false), "语音唤醒监听");
+        assert_eq!(wake_label(true, false), "语音唤醒监听（启动中…）");
+        assert_eq!(wake_label(true, true), "语音唤醒监听");
+        assert_eq!(update_label(false), "检查更新");
+        assert_eq!(update_label(true), "发现新版本…");
+        assert_eq!(CLEAR_OVERLAY_LABEL, "清空桌面标注");
+        assert_eq!(AGENT_MODE_SUBMENU_LABEL, "切换运行模式");
+        assert_eq!(agent_mode_menu_label(AgentMode::Drive), "自动执行 (Drive)");
+        assert_eq!(agent_mode_menu_label(AgentMode::Guide), "视觉引导 (Guide)");
+        assert_eq!(agent_mode_menu_label(AgentMode::DryRun), "演练预览 (Dry-run)");
 
         let mut st = TrayState::default();
+        assert_eq!(st.agent_mode, AgentMode::Drive);
         assert_eq!(tooltip_text(st), "Landdive");
 
         st.wake_word = true;
-        assert_eq!(tooltip_text(st), "Landdive — Starting wake word…");
+        assert_eq!(tooltip_text(st), "Landdive — 正在启动唤醒词…");
 
         st.wake_ready = true;
-        assert_eq!(tooltip_text(st), "Landdive — Listening for wake word");
+        assert_eq!(tooltip_text(st), "Landdive — 正在监听唤醒词");
 
         st.connection = ConnectionState::Connected;
-        assert_eq!(tooltip_text(st), "Landdive — Connected (Wake-word on)");
+        assert_eq!(tooltip_text(st), "Landdive — 运行中（唤醒词已开启）");
 
         st.wake_word = false;
-        assert_eq!(tooltip_text(st), "Landdive — Connected");
+        assert_eq!(tooltip_text(st), "Landdive — 运行中");
+
+        st.wake_available = false;
+        st.wake_word = true;
+        st.connection = ConnectionState::Disconnected;
+        assert_eq!(tooltip_text(st), "Landdive");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_tray_menu_omits_wake_item_when_wake_is_unavailable() {
+        assert!(linux_impl::menu_has_wake_item(TrayState {
+            wake_available: true,
+            ..TrayState::default()
+        }));
+        assert!(!linux_impl::menu_has_wake_item(TrayState {
+            wake_available: false,
+            ..TrayState::default()
+        }));
     }
 
     #[test]
@@ -890,5 +1077,55 @@ mod tests {
         assert!(!tray.is_available());
         tray.update(TrayState::default());
         tray.shutdown();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_menu_ids_map_clear_overlay_and_agent_modes() {
+        let visible_state = TrayState {
+            bar_visible: true,
+            wake_available: true,
+            agent_mode: AgentMode::Guide,
+            ..TrayState::default()
+        };
+        assert_eq!(
+            windows_impl::menu_id_to_command(windows_impl::MENU_TOGGLE_VISIBLE, visible_state),
+            Some(TrayCommand::HideBar)
+        );
+        assert_eq!(
+            windows_impl::menu_id_to_command(windows_impl::MENU_CLEAR_OVERLAY, visible_state),
+            Some(TrayCommand::ClearOverlay)
+        );
+        assert_eq!(
+            windows_impl::menu_id_to_command(windows_impl::MENU_MODE_DRIVE, visible_state),
+            Some(TrayCommand::SetAgentMode(AgentMode::Drive))
+        );
+        assert_eq!(
+            windows_impl::menu_id_to_command(windows_impl::MENU_MODE_GUIDE, visible_state),
+            Some(TrayCommand::SetAgentMode(AgentMode::Guide))
+        );
+        assert_eq!(
+            windows_impl::menu_id_to_command(windows_impl::MENU_MODE_DRY_RUN, visible_state),
+            Some(TrayCommand::SetAgentMode(AgentMode::DryRun))
+        );
+        assert_eq!(
+            windows_impl::menu_id_to_command(windows_impl::MENU_TOGGLE_WAKE, visible_state),
+            Some(TrayCommand::ToggleWakeWord)
+        );
+
+        let no_wake = TrayState {
+            bar_visible: false,
+            wake_available: false,
+            ..TrayState::default()
+        };
+        assert_eq!(
+            windows_impl::menu_id_to_command(windows_impl::MENU_TOGGLE_VISIBLE, no_wake),
+            Some(TrayCommand::ShowBar)
+        );
+        assert_eq!(
+            windows_impl::menu_id_to_command(windows_impl::MENU_TOGGLE_WAKE, no_wake),
+            None
+        );
+        assert_eq!(windows_impl::menu_id_to_command(9999, no_wake), None);
     }
 }

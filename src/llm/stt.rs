@@ -464,10 +464,14 @@ async fn transcribe_wav_openai_compatible(
         form = form.text("language", lang.to_owned());
     }
 
-    let client = Client::builder()
+    let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(STT_TIMEOUT)
-        .user_agent(concat!("freefall/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("landdive/", env!("CARGO_PKG_VERSION")));
+    if crate::llm::config::is_loopback_url(&cfg.base_url) {
+        builder = builder.no_proxy();
+    }
+    let client = builder
         .build()
         .context("Failed to build STT HTTP client")?;
 

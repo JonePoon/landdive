@@ -57,7 +57,12 @@ impl Screen {
         } else {
             None
         };
-        let mut session = self.session_with_bindings(opts, &bindings, displays.as_deref());
+        #[cfg(target_os = "linux")]
+        let x11_replies = opts.replies.is_some() || (opts.bar && capture.is_x11());
+        #[cfg(not(target_os = "linux"))]
+        let x11_replies = false;
+        let mut session =
+            self.session_with_bindings(opts, &bindings, displays.as_deref(), x11_replies);
         if let Some(layout) = capture.layout()
             && let Some(context) = session["context"].as_str()
         {
@@ -67,12 +72,25 @@ impl Screen {
     }
 
     pub fn session(self, opts: &Options) -> Value {
-        self.session_with_bindings(opts, "", None)
+        #[cfg(target_os = "linux")]
+        let x11_replies = opts.replies.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let x11_replies = false;
+        self.session_with_bindings(opts, "", None, x11_replies)
     }
 
-    fn session_with_bindings(self, opts: &Options, bindings: &str, niri: Option<&str>) -> Value {
+    fn session_with_bindings(
+        self,
+        opts: &Options,
+        bindings: &str,
+        niri: Option<&str>,
+        x11_replies: bool,
+    ) -> Value {
         let platform = match opts.mode {
             Mode::Android => "Android touchscreen device (single-tap/swipe UI, no macOS menu bar)",
+            Mode::Ios => {
+                "iOS touchscreen device (single-tap/swipe UI, no macOS menu bar; press home or escape to return to the Home Screen)"
+            }
             Mode::Linux if niri.is_some() => {
                 "Linux desktop running Niri. Use Ctrl for app shortcuts such as copy, paste and new tab. Keys go to the focused app. Use hotkey spotlight to open the app launcher, type the application name with text, then press enter. Check the screen for the resulting window"
             }
@@ -133,8 +151,21 @@ impl Screen {
         });
         if self.ink {
             computer["drawing"] = json!({"supported":["ink","annotations.clear"]});
-            context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible labels.");
-            if !directed {
+            let text_only = opts.ios_text_only();
+            if text_only {
+                context.push_str(" The only drawing tool is text1. Its text goes to a panel beside the phone and never appears in the video, so any position works. Do not use pens or the eraser.");
+            } else {
+                context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible labels.");
+            }
+            if opts.mode == Mode::Ios && !text_only {
+                context.push_str(" The user sees drawings over a live view of the phone on their computer, not on the phone itself.");
+            }
+            if x11_replies {
+                context.push_str(" For diagram labels and callouts, start the text1 text with '@label ' and supply a point at the target. Draw each box as a closed pen stroke first, then place its short label inside. Omit the prefix for ordinary floating replies.");
+            }
+            if !directed && text_only {
+                context.push_str(" Answer spoken or typed questions with a brief text1 ink reply.");
+            } else if !directed {
                 context.push_str(" Answer spoken or typed questions on screen with a brief, readable text1 ink reply. Leave room for the reply and keep it visible until the next request.");
             }
             if opts.has_local_actions() {
@@ -734,6 +765,14 @@ async fn probe_endpoint(
     }
 }
 
+fn missing_tool_label(tool: &str) -> &'static str {
+    if tool == "codex" {
+        "(not installed; optional — use `freefall --login`)"
+    } else {
+        "(missing)"
+    }
+}
+
 #[cfg(not(windows))]
 fn missing_tool_severity(compositor: Compositor, tool: &str) -> ProbeSeverity {
     match (compositor, tool) {
@@ -759,7 +798,21 @@ pub async fn probe_report_with_model_dir(wake_model_dir: Option<&Path>) -> Probe
         .and_then(|cfg| cfg.llm.clone())
         .unwrap_or_default();
     let stt = loaded.and_then(|cfg| cfg.stt).unwrap_or_default();
-    probe_report_with_llm_and_stt(wake_model_dir, &llm, &stt).await
+    probe_report_full(wake_model_dir, None, &llm, &stt).await
+}
+
+pub(crate) async fn probe_report_for(
+    wake_model_dir: Option<&Path>,
+    accounts: Option<&auth::Accounts>,
+) -> ProbeReport {
+    let loaded = crate::config::resolve_load_path(None)
+        .and_then(|path| crate::config::ConfigFile::load_from_path(&path).ok());
+    let llm = loaded
+        .as_ref()
+        .and_then(|cfg| cfg.llm.clone())
+        .unwrap_or_default();
+    let stt = loaded.and_then(|cfg| cfg.stt).unwrap_or_default();
+    probe_report_full(wake_model_dir, accounts, &llm, &stt).await
 }
 
 pub async fn probe_report_with_llm(
@@ -767,11 +820,20 @@ pub async fn probe_report_with_llm(
     llm: &crate::llm::LlmConfig,
 ) -> ProbeReport {
     let stt = crate::llm::SttConfig::default();
-    probe_report_with_llm_and_stt(wake_model_dir, llm, &stt).await
+    probe_report_full(wake_model_dir, None, llm, &stt).await
 }
 
 pub async fn probe_report_with_llm_and_stt(
     wake_model_dir: Option<&Path>,
+    llm: &crate::llm::LlmConfig,
+    stt: &crate::llm::SttConfig,
+) -> ProbeReport {
+    probe_report_full(wake_model_dir, None, llm, stt).await
+}
+
+pub(crate) async fn probe_report_full(
+    wake_model_dir: Option<&Path>,
+    accounts: Option<&auth::Accounts>,
     llm: &crate::llm::LlmConfig,
     stt: &crate::llm::SttConfig,
 ) -> ProbeReport {
@@ -1157,7 +1219,7 @@ pub async fn probe_report_with_llm_and_stt(
         "chrome",
     ];
     #[cfg(windows)]
-    let tools: &[&str] = &["adb", "powershell", "codex", "chrome"];
+    let tools: &[&str] = &["adb", "codex", "chrome"];
     let mut tool_checks = Vec::with_capacity(tools.len() + 2);
     for tool in tools {
         let path = if *tool == "chrome" {
@@ -1172,7 +1234,8 @@ pub async fn probe_report_with_llm_and_stt(
                 let sev = missing_tool_severity(compositor, tool);
                 #[cfg(windows)]
                 let sev = ProbeSeverity::Info;
-                ("(missing)".into(), sev)
+                let missing = missing_tool_label(tool);
+                (missing.into(), sev)
             }
         };
         tool_checks.push(ProbeCheck::new(*tool, value, severity));
@@ -1206,7 +1269,11 @@ pub async fn probe_report_with_llm_and_stt(
 
     let mut account_checks = Vec::new();
     let mut resolved_creds: Option<Credentials> = None;
-    match auth::resolve().await {
+    let result = match accounts {
+        Some(accounts) => auth::resolve_for(accounts).await,
+        None => auth::resolve().await,
+    };
+    match result {
         Ok(creds) => {
             account_checks.push(ProbeCheck::new(
                 "auth",
@@ -1248,10 +1315,11 @@ pub async fn probe_report_with_llm_and_stt(
                     ProbeSeverity::Info,
                 ));
             } else {
-                let hint = format!(
-                    "Click Sign in, run `freefall --login` or `codex login`, or set {}.",
-                    auth::ENV_ACCESS_TOKEN
-                );
+                let hint = if let Some(profile) = accounts.and_then(|a| a.current.as_ref()) {
+                    auth::profile_sign_in_hint(&profile.name)
+                } else {
+                    auth::default_sign_in_hint()
+                };
                 let msg = format!("{e:#}");
                 let reason = msg
                     .strip_suffix(&format!(" {hint}"))
@@ -1300,7 +1368,11 @@ pub async fn probe_report_with_llm_and_stt(
 }
 
 pub async fn probe() -> Result<()> {
-    let report = probe_report().await;
+    probe_for(&auth::Accounts::load(None, false)?).await
+}
+
+pub async fn probe_for(accounts: &auth::Accounts) -> Result<()> {
+    let report = probe_report_for(None, Some(accounts)).await;
     print!("{}", report.format_text());
     Ok(())
 }
@@ -1309,7 +1381,7 @@ pub async fn probe_with_options(opts: &Options) -> Result<()> {
     let wake_dir = opts.wake_config().model_dir;
     let llm = opts.llm_config();
     let stt = opts.stt_config();
-    let report = probe_report_with_llm_and_stt(wake_dir.as_deref(), &llm, &stt).await;
+    let report = probe_report_full(wake_dir.as_deref(), Some(&opts.accounts), &llm, &stt).await;
     print!("{}", report.format_text());
     Ok(())
 }
@@ -1366,7 +1438,7 @@ pub(crate) async fn signal_with_planner(
     sdp: &str,
     planner: Option<PlannerClient>,
 ) -> Result<(StatusCode, String)> {
-    let creds = auth::resolve().await?;
+    let creds = auth::resolve_for(&opts.accounts).await?;
     let http = creds.client()?;
     let session = screen.prepare_session(opts, capture).await?;
     trace.record("start", &json!({"mode":opts.mode, "transport":opts.transport(), "prompt":opts.prompt(), "ink":screen.ink}));
@@ -1477,7 +1549,7 @@ mod tests {
         };
         let opts = Options::parse_from(["freefall", "--mode", "linux"]);
         let displays = niri_displays("HDMI-A-1", vec!["DP-1".into(), "HDMI-A-1".into()])?;
-        let session = screen.session_with_bindings(&opts, "", Some(&displays));
+        let session = screen.session_with_bindings(&opts, "", Some(&displays), false);
         let context = session["context"].as_str().unwrap();
         assert!(context.contains("Displays: DP-1, HDMI-A-1 (active)."));
         assert!(context.contains("hotkey spotlight"));
@@ -1511,10 +1583,11 @@ mod tests {
             (Mode::Sandbox, true, false),
             (Mode::Windows, true, false),
             (Mode::Android, true, false),
+            (Mode::Ios, true, false),
         ] {
             opts.mode = mode;
             opts.set_share_hyprland_bindings(share);
-            let session = screen.session_with_bindings(&opts, bindings, None);
+            let session = screen.session_with_bindings(&opts, bindings, None, false);
             let context = session["context"].as_str().unwrap();
             assert_eq!(context.contains(bindings), expected);
             assert!(context.contains("Keep replies brief."));
@@ -1560,6 +1633,28 @@ mod tests {
             implicit.apply_config(&config);
             assert!(!implicit.planner_enabled());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn label_hint_requires_x11_replies_and_ink() {
+        let mut opts = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+        let mut screen = Screen {
+            width: 1280,
+            height: 720,
+            ink: true,
+        };
+        let hint = |screen: Screen, opts: &Options| {
+            screen.session(opts)["context"]
+                .as_str()
+                .unwrap()
+                .contains("@label ")
+        };
+        assert!(!hint(screen, &opts));
+        opts.replies = Some(tokio::sync::watch::channel(Default::default()).0);
+        assert!(hint(screen, &opts));
+        screen.ink = false;
+        assert!(!hint(screen, &opts));
     }
 
     #[test]
@@ -1609,6 +1704,48 @@ mod tests {
                 && win_ctx.contains("hotkey spotlight")
                 && win_ctx.contains("Start search")
         );
+    }
+
+    #[test]
+    fn ios_context_describes_where_replies_appear() {
+        let mut screen = Screen {
+            width: 540,
+            height: 1170,
+            ink: true,
+        };
+        let session = |screen: Screen, mode: &str, args: &[&str]| {
+            let opts = Options::parse_from([&["freefall", "--mode", mode], args].concat());
+            screen.session(&opts)
+        };
+        let window = session(screen, "ios", &[])["context"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(window.contains("pen2") && window.contains("live view of the phone"));
+        let text = session(screen, "ios", &["--ios-view", "text"])["context"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            text.contains("only drawing tool is text1")
+                && !text.contains("pen2")
+                && !text.contains("live view of the phone")
+        );
+        let linux_with_ios_view = session(screen, "linux", &["--ios-view", "text"])["context"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            linux_with_ios_view.contains("pen2")
+                && !linux_with_ios_view.contains("panel beside the phone")
+                && !linux_with_ios_view.contains("live view of the phone")
+        );
+        screen.ink = false;
+        for args in [&[][..], &["--ios-view", "text", "--no-overlay"][..]] {
+            let off = session(screen, "ios", args);
+            assert!(off["computer"]["drawing"].is_null());
+            assert!(!off["context"].as_str().unwrap().contains("text1"));
+        }
     }
 
     #[test]
@@ -2203,5 +2340,14 @@ mod tests {
             missing_tool_severity(Compositor::GnomeWayland, "hyprctl"),
             ProbeSeverity::Info
         );
+    }
+
+    #[test]
+    fn missing_tool_label_marks_codex_optional() {
+        let codex = missing_tool_label("codex");
+        assert!(codex.contains("optional"), "{codex}");
+        assert!(codex.contains("freefall --login"), "{codex}");
+        assert_eq!(missing_tool_label("chrome"), "(missing)");
+        assert_eq!(missing_tool_label("adb"), "(missing)");
     }
 }

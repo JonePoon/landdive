@@ -30,17 +30,70 @@ pub fn enigo_modifier(name: &str) -> Result<EnigoKey> {
         "right_shift" | "rshift" => EnigoKey::RShift,
         "ctrl" | "control" | "lctrl" | "left_ctrl" | "left_control" => EnigoKey::Control,
         "right_ctrl" | "right_control" | "rctrl" => EnigoKey::RControl,
-        "alt" | "option" | "lalt" | "left_alt" | "right_alt" | "right_option" | "ralt" => {
-            EnigoKey::Alt
-        }
+        "alt" | "option" | "lalt" | "left_alt" => EnigoKey::Alt,
+        #[cfg(windows)]
+        "right_alt" | "right_option" | "ralt" => EnigoKey::RMenu,
+        #[cfg(not(windows))]
+        "right_alt" | "right_option" | "ralt" => EnigoKey::Alt,
         "cmd" | "command" | "super" | "meta" | "logo" | "win" | "windows" | "lwin"
         | "left_win" => EnigoKey::Meta,
-        #[cfg(target_os = "windows")]
+        #[cfg(windows)]
         "rwin" | "right_win" => EnigoKey::RWin,
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(windows))]
         "rwin" | "right_win" => EnigoKey::Meta,
         _ => bail!("Unknown modifier: {name}"),
     })
+}
+
+/// Map a printable US-keyboard ASCII character to its Windows virtual-key code
+/// (`VK_*`) and whether Shift is required on a standard US layout.
+///
+/// Using explicit virtual-key codes instead of `EnigoKey::Unicode` avoids two
+/// Windows-specific issues in `enigo` 0.6:
+/// 1. `VkKeyScanExW` returns `(shift_state << 8) | vk`, which `enigo` forwards
+///    without masking the high byte, breaking shifted chords like `Ctrl++`.
+/// 2. Non-Latin active keyboard layouts return `-1` from `VkKeyScanExW`, making
+///    `enigo` fall back to `KEYEVENTF_UNICODE` (`VK_PACKET`), which breaks
+///    shortcuts (`Ctrl+C`, `Win+D`) and game/app key holds.
+pub fn windows_us_vk(ch: char) -> Option<(u32, bool)> {
+    match ch {
+        'a'..='z' => Some((u32::from(ch.to_ascii_uppercase()), false)),
+        'A'..='Z' => Some((u32::from(ch), true)),
+        '0'..='9' => Some((u32::from(ch), false)),
+        ')' => Some((u32::from(b'0'), true)),
+        '!' => Some((u32::from(b'1'), true)),
+        '@' => Some((u32::from(b'2'), true)),
+        '#' => Some((u32::from(b'3'), true)),
+        '$' => Some((u32::from(b'4'), true)),
+        '%' => Some((u32::from(b'5'), true)),
+        '^' => Some((u32::from(b'6'), true)),
+        '&' => Some((u32::from(b'7'), true)),
+        '*' => Some((u32::from(b'8'), true)),
+        '(' => Some((u32::from(b'9'), true)),
+        ';' => Some((0xBA, false)), // VK_OEM_1
+        ':' => Some((0xBA, true)),
+        '=' => Some((0xBB, false)), // VK_OEM_PLUS
+        '+' => Some((0xBB, true)),
+        ',' => Some((0xBC, false)), // VK_OEM_COMMA
+        '<' => Some((0xBC, true)),
+        '-' => Some((0xBD, false)), // VK_OEM_MINUS
+        '_' => Some((0xBD, true)),
+        '.' => Some((0xBE, false)), // VK_OEM_PERIOD
+        '>' => Some((0xBE, true)),
+        '/' => Some((0xBF, false)), // VK_OEM_2
+        '?' => Some((0xBF, true)),
+        '`' => Some((0xC0, false)), // VK_OEM_3
+        '~' => Some((0xC0, true)),
+        '[' => Some((0xDB, false)), // VK_OEM_4
+        '{' => Some((0xDB, true)),
+        '\\' => Some((0xDC, false)), // VK_OEM_5
+        '|' => Some((0xDC, true)),
+        ']' => Some((0xDD, false)), // VK_OEM_6
+        '}' => Some((0xDD, true)),
+        '\'' => Some((0xDE, false)), // VK_OEM_7
+        '"' => Some((0xDE, true)),
+        _ => None,
+    }
 }
 
 pub fn enigo_key(name: &str) -> Result<EnigoKey> {
@@ -49,38 +102,47 @@ pub fn enigo_key(name: &str) -> Result<EnigoKey> {
         "escape" | "esc" => Some(EnigoKey::Escape),
         "minus" => Some(EnigoKey::Unicode('-')),
         "equal" => Some(EnigoKey::Unicode('=')),
+        "plus" => Some(EnigoKey::Unicode('+')),
         "backspace" | "bs" => Some(EnigoKey::Backspace),
         "tab" | "\t" => Some(EnigoKey::Tab),
-        "left_bracket" => Some(EnigoKey::Unicode('[')),
-        "right_bracket" => Some(EnigoKey::Unicode(']')),
+        "left_bracket" | "bracketleft" => Some(EnigoKey::Unicode('[')),
+        "right_bracket" | "bracketright" => Some(EnigoKey::Unicode(']')),
         "enter" | "return" | "\r" | "\n" => Some(EnigoKey::Return),
         "semicolon" => Some(EnigoKey::Unicode(';')),
-        "apostrophe" => Some(EnigoKey::Unicode('\'')),
-        "grave" => Some(EnigoKey::Unicode('`')),
+        "apostrophe" | "quote" => Some(EnigoKey::Unicode('\'')),
+        "grave" | "backquote" => Some(EnigoKey::Unicode('`')),
+        "tilde" => Some(EnigoKey::Unicode('~')),
         "backslash" => Some(EnigoKey::Unicode('\\')),
         "comma" => Some(EnigoKey::Unicode(',')),
         "period" => Some(EnigoKey::Unicode('.')),
         "slash" => Some(EnigoKey::Unicode('/')),
         "space" | " " => Some(EnigoKey::Space),
         "home" => Some(EnigoKey::Home),
-        "up" => Some(EnigoKey::UpArrow),
+        "up" | "arrowup" => Some(EnigoKey::UpArrow),
         "pageup" | "page_up" | "pgup" => Some(EnigoKey::PageUp),
-        "left" => Some(EnigoKey::LeftArrow),
-        "right" => Some(EnigoKey::RightArrow),
+        "left" | "arrowleft" => Some(EnigoKey::LeftArrow),
+        "right" | "arrowright" => Some(EnigoKey::RightArrow),
         "end" => Some(EnigoKey::End),
-        "down" => Some(EnigoKey::DownArrow),
+        "down" | "arrowdown" => Some(EnigoKey::DownArrow),
         "pagedown" | "page_down" | "pgdn" => Some(EnigoKey::PageDown),
         "delete" | "del" => Some(EnigoKey::Delete),
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
         "insert" | "ins" => Some(EnigoKey::Insert),
-        "caps_lock" | "capslock" => Some(EnigoKey::CapsLock),
-        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
-        "prtsc" | "printscreen" | "print_screen" | "print" | "snapshot" => {
-            Some(EnigoKey::PrintScr)
-        }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+        "printscreen" | "print_screen" | "prtsc" | "print" | "snapshot" => Some(EnigoKey::PrintScr),
+        #[cfg(windows)]
         "apps" | "menu" | "context_menu" => Some(EnigoKey::Apps),
-        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
         "pause" | "break" => Some(EnigoKey::Pause),
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+        "num_lock" | "numlock" => Some(EnigoKey::Numlock),
+        "caps_lock" | "capslock" => Some(EnigoKey::CapsLock),
+        "volume_up" | "volumeup" => Some(EnigoKey::VolumeUp),
+        "volume_down" | "volumedown" => Some(EnigoKey::VolumeDown),
+        "volume_mute" | "volumemute" | "mute" => Some(EnigoKey::VolumeMute),
+        "media_play_pause" | "play_pause" => Some(EnigoKey::MediaPlayPause),
+        "media_next" | "media_next_track" => Some(EnigoKey::MediaNextTrack),
+        "media_prev" | "media_prev_track" => Some(EnigoKey::MediaPrevTrack),
         "f1" => Some(EnigoKey::F1),
         "f2" => Some(EnigoKey::F2),
         "f3" => Some(EnigoKey::F3),
@@ -93,6 +155,22 @@ pub fn enigo_key(name: &str) -> Result<EnigoKey> {
         "f10" => Some(EnigoKey::F10),
         "f11" => Some(EnigoKey::F11),
         "f12" => Some(EnigoKey::F12),
+        "f13" => Some(EnigoKey::F13),
+        "f14" => Some(EnigoKey::F14),
+        "f15" => Some(EnigoKey::F15),
+        "f16" => Some(EnigoKey::F16),
+        "f17" => Some(EnigoKey::F17),
+        "f18" => Some(EnigoKey::F18),
+        "f19" => Some(EnigoKey::F19),
+        "f20" => Some(EnigoKey::F20),
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+        "f21" => Some(EnigoKey::F21),
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+        "f22" => Some(EnigoKey::F22),
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+        "f23" => Some(EnigoKey::F23),
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+        "f24" => Some(EnigoKey::F24),
         _ => enigo_modifier(&lower).ok(),
     };
     if let Some(key) = mapped {
@@ -253,6 +331,12 @@ mod tests {
         assert_eq!(enigo_key("esc")?, EnigoKey::Escape);
         assert_eq!(enigo_key("page_up")?, EnigoKey::PageUp);
         assert_eq!(enigo_key("F12")?, EnigoKey::F12);
+        assert_eq!(enigo_key("F13")?, EnigoKey::F13);
+        assert_eq!(enigo_key("bracketleft")?, EnigoKey::Unicode('['));
+        assert_eq!(enigo_key("bracketright")?, EnigoKey::Unicode(']'));
+        assert_eq!(enigo_key("plus")?, EnigoKey::Unicode('+'));
+        assert_eq!(enigo_key("del")?, EnigoKey::Delete);
+        assert_eq!(enigo_key("arrowup")?, EnigoKey::UpArrow);
         assert_eq!(enigo_key("é")?, EnigoKey::Unicode('é'));
         assert_eq!(enigo_key("slash")?, EnigoKey::Unicode('/'));
         assert_eq!(enigo_key("bs")?, EnigoKey::Backspace);
@@ -271,6 +355,21 @@ mod tests {
         }
         assert!(enigo_key("\0").is_err());
         assert!(enigo_key("nonexistent_key").is_err());
+
+        assert_eq!(windows_us_vk('a'), Some((u32::from(b'A'), false)));
+        assert_eq!(windows_us_vk('A'), Some((u32::from(b'A'), true)));
+        assert_eq!(windows_us_vk('5'), Some((u32::from(b'5'), false)));
+        assert_eq!(windows_us_vk('%'), Some((u32::from(b'5'), true)));
+        assert_eq!(windows_us_vk('='), Some((0xBB, false)));
+        assert_eq!(windows_us_vk('+'), Some((0xBB, true)));
+        assert_eq!(windows_us_vk('-'), Some((0xBD, false)));
+        assert_eq!(windows_us_vk('_'), Some((0xBD, true)));
+        assert_eq!(windows_us_vk('/'), Some((0xBF, false)));
+        assert_eq!(windows_us_vk('?'), Some((0xBF, true)));
+        assert_eq!(windows_us_vk('['), Some((0xDB, false)));
+        assert_eq!(windows_us_vk('{'), Some((0xDB, true)));
+        assert_eq!(windows_us_vk('é'), None);
+        assert_eq!(windows_us_vk(' '), None);
         Ok(())
     }
 }

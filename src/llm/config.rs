@@ -1,5 +1,5 @@
 //! Multi-LLM provider configuration, presets, API key resolution, and secret redaction.
-use std::env;
+use std::{env, fmt};
 
 use anyhow::{Result, ensure};
 use clap::ValueEnum;
@@ -41,9 +41,19 @@ impl LlmProviderKind {
             | "openai"
             | "oai"
             | "compatible"
+            | "landdive-cloud"
+            | "landdive"
+            | "cloud"
+            | "ldive-cloud"
             | "deepseek"
             | "qwen"
             | "dashscope"
+            | "doubao"
+            | "ark"
+            | "volces"
+            | "volcengine"
+            | "kimi"
+            | "moonshot"
             | "glm"
             | "zhipu"
             | "siliconflow"
@@ -250,57 +260,21 @@ pub struct ProviderPreset {
 
 pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
+        id: "landdive-cloud",
+        label: "Landdive 云托管 (自动路由)",
+        kind: LlmProviderKind::OpenAiCompatible,
+        base_url: "https://api.landdive.ai/v1",
+        default_model: "landdive-auto",
+        api_key_env: "LANDDIVE_CLOUD_TOKEN",
+        requires_key: true,
+    },
+    ProviderPreset {
         id: "openai",
         label: "OpenAI",
         kind: LlmProviderKind::OpenAiCompatible,
         base_url: "https://api.openai.com/v1",
         default_model: "gpt-4o",
         api_key_env: "OPENAI_API_KEY",
-        requires_key: true,
-    },
-    ProviderPreset {
-        id: "deepseek",
-        label: "DeepSeek",
-        kind: LlmProviderKind::OpenAiCompatible,
-        base_url: "https://api.deepseek.com/v1",
-        default_model: "deepseek-chat",
-        api_key_env: "DEEPSEEK_API_KEY",
-        requires_key: true,
-    },
-    ProviderPreset {
-        id: "qwen",
-        label: "通义千问 (DashScope)",
-        kind: LlmProviderKind::OpenAiCompatible,
-        base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        default_model: "qwen-vl-max",
-        api_key_env: "DASHSCOPE_API_KEY",
-        requires_key: true,
-    },
-    ProviderPreset {
-        id: "glm",
-        label: "智谱 GLM",
-        kind: LlmProviderKind::OpenAiCompatible,
-        base_url: "https://open.bigmodel.cn/api/paas/v4",
-        default_model: "glm-4v-plus",
-        api_key_env: "ZHIPU_API_KEY",
-        requires_key: true,
-    },
-    ProviderPreset {
-        id: "siliconflow",
-        label: "硅基流动 (SiliconFlow)",
-        kind: LlmProviderKind::OpenAiCompatible,
-        base_url: "https://api.siliconflow.cn/v1",
-        default_model: "Qwen/Qwen2.5-VL-72B-Instruct",
-        api_key_env: "SILICONFLOW_API_KEY",
-        requires_key: true,
-    },
-    ProviderPreset {
-        id: "openrouter",
-        label: "OpenRouter",
-        kind: LlmProviderKind::OpenAiCompatible,
-        base_url: "https://openrouter.ai/api/v1",
-        default_model: "anthropic/claude-sonnet-4",
-        api_key_env: "OPENROUTER_API_KEY",
         requires_key: true,
     },
     ProviderPreset {
@@ -331,6 +305,69 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         requires_key: true,
     },
     ProviderPreset {
+        id: "qwen",
+        label: "通义千问 (DashScope)",
+        kind: LlmProviderKind::OpenAiCompatible,
+        base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        default_model: "qwen-vl-max",
+        api_key_env: "DASHSCOPE_API_KEY",
+        requires_key: true,
+    },
+    ProviderPreset {
+        id: "doubao",
+        label: "豆包视觉 (火山方舟)",
+        kind: LlmProviderKind::OpenAiCompatible,
+        base_url: "https://ark.cn-beijing.volces.com/api/v3",
+        default_model: "doubao-1-5-vision-pro-32k-250115",
+        api_key_env: "ARK_API_KEY",
+        requires_key: true,
+    },
+    ProviderPreset {
+        id: "kimi",
+        label: "Kimi 视觉 (Moonshot)",
+        kind: LlmProviderKind::OpenAiCompatible,
+        base_url: "https://api.moonshot.cn/v1",
+        default_model: "moonshot-v1-8k-vision-preview",
+        api_key_env: "MOONSHOT_API_KEY",
+        requires_key: true,
+    },
+    ProviderPreset {
+        id: "glm",
+        label: "智谱 GLM",
+        kind: LlmProviderKind::OpenAiCompatible,
+        base_url: "https://open.bigmodel.cn/api/paas/v4",
+        default_model: "glm-4v-plus",
+        api_key_env: "ZHIPU_API_KEY",
+        requires_key: true,
+    },
+    ProviderPreset {
+        id: "siliconflow",
+        label: "硅基流动 (SiliconFlow)",
+        kind: LlmProviderKind::OpenAiCompatible,
+        base_url: "https://api.siliconflow.cn/v1",
+        default_model: "Qwen/Qwen2.5-VL-72B-Instruct",
+        api_key_env: "SILICONFLOW_API_KEY",
+        requires_key: true,
+    },
+    ProviderPreset {
+        id: "deepseek",
+        label: "DeepSeek VL (经硅基流动视觉)",
+        kind: LlmProviderKind::OpenAiCompatible,
+        base_url: "https://api.siliconflow.cn/v1",
+        default_model: "deepseek-ai/deepseek-vl2",
+        api_key_env: "SILICONFLOW_API_KEY",
+        requires_key: true,
+    },
+    ProviderPreset {
+        id: "openrouter",
+        label: "OpenRouter",
+        kind: LlmProviderKind::OpenAiCompatible,
+        base_url: "https://openrouter.ai/api/v1",
+        default_model: "anthropic/claude-sonnet-4",
+        api_key_env: "OPENROUTER_API_KEY",
+        requires_key: true,
+    },
+    ProviderPreset {
         id: "ollama",
         label: "Ollama (本地)",
         kind: LlmProviderKind::OpenAiCompatible,
@@ -357,15 +394,6 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         api_key_env: "LANDDIVE_LLM_API_KEY",
         requires_key: false,
     },
-    ProviderPreset {
-        id: "skydive",
-        label: "OpenAI Skydive (WebRTC)",
-        kind: LlmProviderKind::Skydive,
-        base_url: "",
-        default_model: "",
-        api_key_env: "",
-        requires_key: false,
-    },
 ];
 
 /// Lookup a provider preset by canonical id (case-insensitive) or common alias.
@@ -381,13 +409,16 @@ pub fn find_preset(id: &str) -> Option<&'static ProviderPreset> {
         return Some(preset);
     }
     let alias = match trimmed.to_ascii_lowercase().as_str() {
+        "landdive" | "cloud" | "ldive-cloud" => "landdive-cloud",
         "claude" => "anthropic",
         "google" | "google-gemini" => "gemini",
         "live" | "gemini_live" | "gemini-stream" | "screen-stream" => "gemini-live",
         "dashscope" | "tongyi" => "qwen",
+        "ark" | "volces" | "volcengine" => "doubao",
+        "moonshot" => "kimi",
         "zhipu" | "bigmodel" => "glm",
+        "deepseek-vl" | "deepseek-vl2" => "deepseek",
         "lm-studio" | "lm_studio" => "lmstudio",
-        "webrtc" | "chatgpt" => "skydive",
         _ => return None,
     };
     PROVIDER_PRESETS.iter().find(|p| p.id == alias)
@@ -465,8 +496,12 @@ fn validate_env_name(name: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
+fn redacted_api_key_for_debug(key: &str) -> &'static str {
+    if key.is_empty() { "" } else { "[REDACTED]" }
+}
+
 /// Optional dedicated vision grounder model configuration for dual-model coordinate localization.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GrounderConfig {
     pub enabled: bool,
@@ -476,6 +511,20 @@ pub struct GrounderConfig {
     pub model: String,
     pub api_key: String,
     pub api_key_env: String,
+}
+
+impl fmt::Debug for GrounderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GrounderConfig")
+            .field("enabled", &self.enabled)
+            .field("provider", &self.provider)
+            .field("preset", &self.preset)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &redacted_api_key_for_debug(&self.api_key))
+            .field("api_key_env", &self.api_key_env)
+            .finish()
+    }
 }
 
 impl Default for GrounderConfig {
@@ -581,6 +630,9 @@ impl GrounderConfig {
             coordinate_grid: false,
             stream_fps: 1.0,
             frame_diff_threshold: 0.0,
+            max_budget_usd: None,
+            reasoning_effort: String::new(),
+            service_tier: String::new(),
         }
     }
 
@@ -609,8 +661,13 @@ impl GrounderConfig {
     }
 }
 
+/// Allowed reasoning-effort values for multi-LLM visual requests (empty string uses model default).
+pub const LLM_REASONING_EFFORTS: &[&str] = &["", "none", "xlow", "low", "medium", "high", "xhigh"];
+/// Allowed service-tier presets for UI/config (`""` = default, `"fast"` -> OpenAI `"priority"`, `"flex"` -> `"flex"`).
+pub const LLM_SERVICE_TIERS: &[&str] = &["", "fast", "flex"];
+
 /// Persistent and runtime configuration for the multi-LLM visual agent.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LlmConfig {
     pub provider: LlmProviderKind,
@@ -640,6 +697,45 @@ pub struct LlmConfig {
     pub stream_fps: f32,
     /// Zero-model local frame-difference threshold (0.0..=0.5; 0.0 disables change gating).
     pub frame_diff_threshold: f32,
+    /// Optional per-task USD spending ceiling (`None` = disabled; finite positive value trips circuit breaker).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_budget_usd: Option<f64>,
+    /// Optional reasoning effort (`""` = model default; `"none" | "xlow" | "low" | "medium" | "high" | "xhigh"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning_effort: String,
+    /// Optional service tier (`""` / `"default"` = unset; `"fast"` -> OpenAI `"priority"`; `"flex"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub service_tier: String,
+}
+
+impl fmt::Debug for LlmConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LlmConfig")
+            .field("provider", &self.provider)
+            .field("preset", &self.preset)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &redacted_api_key_for_debug(&self.api_key))
+            .field("api_key_env", &self.api_key_env)
+            .field("agent_mode", &self.agent_mode)
+            .field("uia_enabled", &self.uia_enabled)
+            .field("instant_commands", &self.instant_commands)
+            .field("max_steps", &self.max_steps)
+            .field("step_delay_ms", &self.step_delay_ms)
+            .field("temperature", &self.temperature)
+            .field("max_image_width", &self.max_image_width)
+            .field("confirm_dangerous", &self.confirm_dangerous)
+            .field("system_prompt", &self.system_prompt)
+            .field("grounder", &self.grounder)
+            .field("realtime_game_mode", &self.realtime_game_mode)
+            .field("coordinate_grid", &self.coordinate_grid)
+            .field("stream_fps", &self.stream_fps)
+            .field("frame_diff_threshold", &self.frame_diff_threshold)
+            .field("max_budget_usd", &self.max_budget_usd)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("service_tier", &self.service_tier)
+            .finish()
+    }
 }
 
 impl Default for LlmConfig {
@@ -654,8 +750,8 @@ impl Default for LlmConfig {
             agent_mode: AgentMode::Drive,
             uia_enabled: true,
             instant_commands: true,
-            // 0 = unlimited steps; let the model decide when the goal is complete (double-Esc stops).
-            max_steps: 0,
+            // Safe default step ceiling (25); set 0 explicitly for unlimited runs (double-Esc stops).
+            max_steps: 25,
             step_delay_ms: 250,
             temperature: 0.1,
             max_image_width: 1280,
@@ -666,6 +762,9 @@ impl Default for LlmConfig {
             coordinate_grid: false,
             stream_fps: 1.0,
             frame_diff_threshold: 0.015,
+            max_budget_usd: None,
+            reasoning_effort: String::new(),
+            service_tier: String::new(),
         }
     }
 }
@@ -696,6 +795,26 @@ impl LlmConfig {
             self.step_delay_ms.min(80)
         } else {
             self.step_delay_ms
+        }
+    }
+
+    /// Effective reasoning effort for LLM requests (`None` when unset/blank so model default applies).
+    pub fn effective_reasoning_effort(&self) -> Option<&str> {
+        let effort = self.reasoning_effort.trim();
+        if effort.is_empty() {
+            None
+        } else {
+            Some(effort)
+        }
+    }
+
+    /// Effective `service_tier` request value for OpenAI-compatible endpoints.
+    /// Maps `"fast"` to `"priority"`, treats `""` / `"default"` as unset, and passes other tiers through.
+    pub fn request_service_tier(&self) -> Option<&str> {
+        match self.service_tier.trim() {
+            "" | "default" => None,
+            "fast" => Some("priority"),
+            tier => Some(tier),
         }
     }
 
@@ -799,6 +918,14 @@ impl LlmConfig {
 
     /// Populate provider kind, base URL, default model, and API key env from a preset.
     pub fn apply_preset(&mut self, preset_id: &str) {
+        if preset_id.trim().eq_ignore_ascii_case("skydive") {
+            self.preset = "skydive".to_owned();
+            self.provider = LlmProviderKind::Skydive;
+            self.base_url.clear();
+            self.model.clear();
+            self.api_key_env.clear();
+            return;
+        }
         if let Some(preset) = find_preset(preset_id) {
             self.preset = preset.id.to_owned();
             self.provider = preset.kind;
@@ -809,40 +936,81 @@ impl LlmConfig {
     }
 
     /// Switch the wire protocol while keeping `preset`, `base_url`, and `model` consistent.
-    /// Prevents stale `"skydive"` or incompatible preset defaults from blocking validation.
+    /// Automatically resets `base_url`, `model`, and `api_key_env` to the target protocol's default
+    /// preset whenever they are empty or still equal to a default from the previous protocol.
     pub fn set_provider(&mut self, kind: LlmProviderKind) {
         if kind == LlmProviderKind::Skydive {
             self.apply_preset("skydive");
             return;
         }
-        let was_skydive = self.is_skydive() || self.preset.eq_ignore_ascii_case("skydive");
-        let preset_mismatch = find_preset(&self.preset).is_some_and(|p| p.kind != kind);
+        let old_kind = self.provider;
+        let old_preset = find_preset(&self.preset);
+        let was_skydive =
+            old_kind == LlmProviderKind::Skydive || self.preset.eq_ignore_ascii_case("skydive");
+        let cur_url = self.base_url.trim();
+        let cur_model = self.model.trim();
+        let cur_env = self.api_key_env.trim();
+
+        let url_matches_old_default = cur_url.is_empty()
+            || old_preset
+                .is_some_and(|p| !p.base_url.is_empty() && p.base_url.eq_ignore_ascii_case(cur_url))
+            || PROVIDER_PRESETS.iter().any(|p| {
+                p.kind == old_kind
+                    && !p.base_url.is_empty()
+                    && p.base_url.eq_ignore_ascii_case(cur_url)
+            });
+        let model_matches_old_default = cur_model.is_empty()
+            || old_preset.is_some_and(|p| {
+                !p.default_model.is_empty() && p.default_model.eq_ignore_ascii_case(cur_model)
+            })
+            || PROVIDER_PRESETS.iter().any(|p| {
+                p.kind == old_kind
+                    && !p.default_model.is_empty()
+                    && p.default_model.eq_ignore_ascii_case(cur_model)
+            });
+        let env_matches_old_default = cur_env.is_empty()
+            || old_preset.is_some_and(|p| {
+                !p.api_key_env.is_empty() && p.api_key_env.eq_ignore_ascii_case(cur_env)
+            })
+            || PROVIDER_PRESETS.iter().any(|p| {
+                p.kind == old_kind
+                    && !p.api_key_env.is_empty()
+                    && p.api_key_env.eq_ignore_ascii_case(cur_env)
+            });
+
+        let preset_mismatch = old_preset.is_some_and(|p| p.kind != kind);
         self.provider = kind;
-        if was_skydive || preset_mismatch || self.base_url.trim().is_empty() {
-            let default_preset = match kind {
-                LlmProviderKind::OpenAiCompatible => "openai",
-                LlmProviderKind::Anthropic => "anthropic",
-                LlmProviderKind::Gemini => "gemini",
-                LlmProviderKind::GeminiLive => "gemini-live",
-                LlmProviderKind::Skydive => "skydive",
-            };
-            if let Some(preset) = find_preset(default_preset) {
-                if was_skydive || self.base_url.trim().is_empty() {
-                    self.base_url = preset.base_url.to_owned();
-                    self.preset = preset.id.to_owned();
+
+        let default_preset = match kind {
+            LlmProviderKind::OpenAiCompatible => "openai",
+            LlmProviderKind::Anthropic => "anthropic",
+            LlmProviderKind::Gemini => "gemini",
+            LlmProviderKind::GeminiLive => "gemini-live",
+            LlmProviderKind::Skydive => unreachable!(),
+        };
+        if let Some(preset) = find_preset(default_preset) {
+            let switched = old_kind != kind;
+            let reset_url = was_skydive || cur_url.is_empty() || (switched && url_matches_old_default);
+            let reset_model =
+                was_skydive || cur_model.is_empty() || (switched && model_matches_old_default);
+            let reset_env =
+                was_skydive || cur_env.is_empty() || (switched && env_matches_old_default);
+
+            if reset_url {
+                self.base_url = preset.base_url.to_owned();
+                self.preset = preset.id.to_owned();
+            } else if was_skydive || preset_mismatch {
+                self.preset = if kind == LlmProviderKind::OpenAiCompatible {
+                    "custom".to_owned()
                 } else {
-                    self.preset = if kind == LlmProviderKind::OpenAiCompatible {
-                        "custom".to_owned()
-                    } else {
-                        preset.id.to_owned()
-                    };
-                }
-                if was_skydive || self.model.trim().is_empty() {
-                    self.model = preset.default_model.to_owned();
-                }
-                if was_skydive || self.api_key_env.trim().is_empty() {
-                    self.api_key_env = preset.api_key_env.to_owned();
-                }
+                    preset.id.to_owned()
+                };
+            }
+            if reset_model {
+                self.model = preset.default_model.to_owned();
+            }
+            if reset_env {
+                self.api_key_env = preset.api_key_env.to_owned();
             }
         }
     }
@@ -873,6 +1041,24 @@ impl LlmConfig {
                 && (0.0..=0.5).contains(&self.frame_diff_threshold),
             "LLM frame_diff_threshold must be between 0.0 and 0.5"
         );
+        if let Some(budget) = self.max_budget_usd {
+            ensure!(
+                budget.is_finite() && budget > 0.0,
+                "LLM max_budget_usd must be a finite positive USD amount"
+            );
+        }
+        let effort = self.reasoning_effort.trim();
+        ensure!(
+            !self.reasoning_effort.chars().any(char::is_control)
+                && LLM_REASONING_EFFORTS.contains(&effort),
+            "LLM reasoning_effort must be empty or one of: none, xlow, low, medium, high, xhigh"
+        );
+        let tier = self.service_tier.trim();
+        ensure!(
+            !self.service_tier.chars().any(char::is_control)
+                && matches!(tier, "" | "default" | "fast" | "priority" | "flex"),
+            "LLM service_tier must be empty or one of: default, fast, priority, flex"
+        );
         ensure!(
             self.system_prompt.len() <= 32 * 1024 && !self.system_prompt.contains('\0'),
             "LLM system_prompt must be valid text up to 32 KiB"
@@ -898,7 +1084,7 @@ impl LlmConfig {
 }
 
 /// Optional Speech-to-Text configuration (Windows offline SAPI or Whisper-compatible API).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SttConfig {
     pub enabled: bool,
@@ -909,6 +1095,21 @@ pub struct SttConfig {
     pub api_key: String,
     pub api_key_env: String,
     pub language: String,
+}
+
+impl fmt::Debug for SttConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SttConfig")
+            .field("enabled", &self.enabled)
+            .field("backend", &self.backend)
+            .field("preset", &self.preset)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &redacted_api_key_for_debug(&self.api_key))
+            .field("api_key_env", &self.api_key_env)
+            .field("language", &self.language)
+            .finish()
+    }
 }
 
 impl Default for SttConfig {
@@ -966,6 +1167,27 @@ impl SttConfig {
     /// Return true when the configured STT backend has enough settings to attempt transcription.
     pub fn is_ready(&self) -> bool {
         self.is_ready_with(|name| env::var(name).ok())
+    }
+
+    /// Return true when the configured STT backend is ready, including API key fallback to `llm`.
+    pub fn is_ready_with_llm(&self, llm: &LlmConfig) -> bool {
+        self.is_ready_with_llm_lookup(llm, |name| env::var(name).ok())
+    }
+
+    pub(crate) fn is_ready_with_llm_lookup<F>(&self, llm: &LlmConfig, lookup: F) -> bool
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if self.backend == SttBackendKind::WindowsNative {
+            return true;
+        }
+        if self.base_url.trim().is_empty() || self.model.trim().is_empty() {
+            return false;
+        }
+        if !self.requires_api_key() {
+            return true;
+        }
+        self.resolve_api_key_with(llm, lookup).is_some()
     }
 
     pub(crate) fn is_ready_with<F>(&self, lookup: F) -> bool
@@ -1195,21 +1417,31 @@ mod tests {
 
     #[test]
     fn presets_cover_all_required_vendors_and_apply_cleanly() {
+        assert_eq!(PROVIDER_PRESETS[0].id, "landdive-cloud");
+        assert!(
+            PROVIDER_PRESETS.iter().all(|p| p.id != "skydive"),
+            "skydive must be removed from PROVIDER_PRESETS"
+        );
+        assert!(find_preset("skydive").is_none());
+
         let required = [
+            "landdive-cloud",
             "openai",
-            "deepseek",
-            "qwen",
-            "glm",
-            "siliconflow",
-            "openrouter",
             "anthropic",
             "gemini",
             "gemini-live",
+            "qwen",
+            "doubao",
+            "kimi",
+            "glm",
+            "siliconflow",
+            "deepseek",
+            "openrouter",
             "ollama",
             "lmstudio",
             "custom",
-            "skydive",
         ];
+        assert_eq!(PROVIDER_PRESETS.len(), required.len());
         for id in required {
             let preset = find_preset(id).unwrap_or_else(|| panic!("missing preset: {id}"));
             assert_eq!(preset.id, id);
@@ -1225,9 +1457,17 @@ mod tests {
                 .unwrap_or_else(|e| panic!("preset {id} failed validate: {e:#}"));
         }
 
+        // DeepSeek preset must point to a vision-capable model rather than text-only deepseek-chat.
+        let ds = find_preset("deepseek").unwrap();
+        assert_ne!(ds.default_model, "deepseek-chat");
+        assert!(ds.default_model.contains("vl"));
+
         // Verify alias lookup and loose provider parsing.
+        assert_eq!(find_preset("cloud").unwrap().id, "landdive-cloud");
         assert_eq!(find_preset("claude").unwrap().id, "anthropic");
         assert_eq!(find_preset("dashscope").unwrap().id, "qwen");
+        assert_eq!(find_preset("ark").unwrap().id, "doubao");
+        assert_eq!(find_preset("moonshot").unwrap().id, "kimi");
         assert_eq!(find_preset("lm-studio").unwrap().id, "lmstudio");
         assert_eq!(
             LlmProviderKind::parse_loose("claude"),
@@ -1242,6 +1482,18 @@ mod tests {
             Some(LlmProviderKind::OpenAiCompatible)
         );
         assert_eq!(
+            LlmProviderKind::parse_loose("doubao"),
+            Some(LlmProviderKind::OpenAiCompatible)
+        );
+        assert_eq!(
+            LlmProviderKind::parse_loose("kimi"),
+            Some(LlmProviderKind::OpenAiCompatible)
+        );
+        assert_eq!(
+            LlmProviderKind::parse_loose("landdive-cloud"),
+            Some(LlmProviderKind::OpenAiCompatible)
+        );
+        assert_eq!(
             LlmProviderKind::parse_loose("skydive"),
             Some(LlmProviderKind::Skydive)
         );
@@ -1250,7 +1502,8 @@ mod tests {
             Some(LlmProviderKind::GeminiLive)
         );
         assert_eq!(find_preset("live").unwrap().id, "gemini-live");
-        assert_eq!(LlmConfig::default().max_steps, 0);
+        assert_eq!(LlmConfig::default().max_steps, 25);
+        assert_eq!(LlmConfig::default().max_budget_usd, None);
         let mut live_cfg = LlmConfig::default();
         live_cfg.apply_preset("gemini-live");
         live_cfg.realtime_game_mode = true;
@@ -1261,6 +1514,119 @@ mod tests {
         assert!(live_cfg.effective_coordinate_grid());
         live_cfg.validate().unwrap();
         assert_eq!(LlmProviderKind::parse_loose("unknown-vendor"), None);
+    }
+
+    #[test]
+    fn debug_impls_redact_api_keys_and_keep_empty_keys_blank() {
+        let secret = concat!("sk-", "super-secret-value-999");
+        let llm = LlmConfig {
+            api_key: secret.to_owned(),
+            grounder: Some(GrounderConfig {
+                api_key: "grounder-secret-123".to_owned(),
+                ..GrounderConfig::default()
+            }),
+            ..LlmConfig::default()
+        };
+        let llm_dbg = format!("{llm:?}");
+        assert!(!llm_dbg.contains(secret), "{llm_dbg}");
+        assert!(!llm_dbg.contains("grounder-secret-123"), "{llm_dbg}");
+        assert!(llm_dbg.contains("api_key: \"[REDACTED]\""), "{llm_dbg}");
+
+        let empty_llm = LlmConfig::default();
+        let empty_llm_dbg = format!("{empty_llm:?}");
+        assert!(empty_llm_dbg.contains("api_key: \"\""), "{empty_llm_dbg}");
+
+        let empty_grounder = GrounderConfig::default();
+        let empty_g_dbg = format!("{empty_grounder:?}");
+        assert!(empty_g_dbg.contains("api_key: \"\""), "{empty_g_dbg}");
+
+        let stt = SttConfig {
+            api_key: "stt-secret-xyz".to_owned(),
+            ..SttConfig::default()
+        };
+        let stt_dbg = format!("{stt:?}");
+        assert!(!stt_dbg.contains("stt-secret-xyz"), "{stt_dbg}");
+        assert!(stt_dbg.contains("api_key: \"[REDACTED]\""), "{stt_dbg}");
+
+        let empty_stt = SttConfig::default();
+        let empty_stt_dbg = format!("{empty_stt:?}");
+        assert!(empty_stt_dbg.contains("api_key: \"\""), "{empty_stt_dbg}");
+    }
+
+    #[test]
+    fn set_provider_resets_old_preset_defaults_and_preserves_custom_overrides() {
+        // Switching from OpenAI defaults to Anthropic resets base_url, model, and api_key_env.
+        let mut cfg = LlmConfig::default();
+        cfg.set_provider(LlmProviderKind::Anthropic);
+        assert_eq!(cfg.provider, LlmProviderKind::Anthropic);
+        assert_eq!(cfg.preset, "anthropic");
+        assert_eq!(cfg.base_url, "https://api.anthropic.com");
+        assert_eq!(cfg.model, "claude-sonnet-4-20250514");
+        assert_eq!(cfg.api_key_env, "ANTHROPIC_API_KEY");
+        cfg.validate().unwrap();
+
+        // Switching from Anthropic defaults to Gemini resets defaults again.
+        cfg.set_provider(LlmProviderKind::Gemini);
+        assert_eq!(cfg.provider, LlmProviderKind::Gemini);
+        assert_eq!(cfg.preset, "gemini");
+        assert_eq!(cfg.base_url, "https://generativelanguage.googleapis.com");
+        assert_eq!(cfg.model, "gemini-2.5-flash");
+        assert_eq!(cfg.api_key_env, "GEMINI_API_KEY");
+        cfg.validate().unwrap();
+
+        // Custom proxy URL and custom model are preserved when switching protocol.
+        let mut custom = LlmConfig {
+            base_url: "https://proxy.corp.internal/v1".to_owned(),
+            model: "my-custom-claude".to_owned(),
+            api_key_env: "CORP_GATEWAY_KEY".to_owned(),
+            ..LlmConfig::default()
+        };
+        custom.set_provider(LlmProviderKind::Anthropic);
+        assert_eq!(custom.provider, LlmProviderKind::Anthropic);
+        assert_eq!(custom.base_url, "https://proxy.corp.internal/v1");
+        assert_eq!(custom.model, "my-custom-claude");
+        assert_eq!(custom.api_key_env, "CORP_GATEWAY_KEY");
+        custom.validate().unwrap();
+    }
+
+    #[test]
+    fn max_budget_usd_validates_positive_finite_and_round_trips() {
+        let mut cfg = LlmConfig {
+            max_budget_usd: Some(1.5),
+            ..LlmConfig::default()
+        };
+        cfg.validate().unwrap();
+        let serialized = toml::to_string(&cfg).unwrap();
+        assert!(serialized.contains("max_budget_usd = 1.5"), "{serialized}");
+        let parsed: LlmConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(parsed.max_budget_usd, Some(1.5));
+
+        for invalid in [0.0, -0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            cfg.max_budget_usd = Some(invalid);
+            assert!(
+                cfg.validate().is_err(),
+                "expected invalid budget {invalid:?} to fail validate"
+            );
+        }
+    }
+
+    #[test]
+    fn stt_is_ready_with_llm_considers_llm_fallback_and_required_fields() {
+        let llm_with_key = LlmConfig {
+            api_key: "sk-llm-shared-key".to_owned(),
+            ..LlmConfig::default()
+        };
+        let llm_no_key = LlmConfig::default();
+
+        let mut stt = SttConfig::default();
+        stt.apply_preset("openai");
+        assert!(!stt.is_ready_with(|_| None));
+        assert!(!stt.is_ready_with_llm_lookup(&llm_no_key, |_| None));
+        assert!(stt.is_ready_with_llm_lookup(&llm_with_key, |_| None));
+
+        // Even with an LLM key fallback, missing base_url or model must not report ready.
+        stt.base_url.clear();
+        assert!(!stt.is_ready_with_llm_lookup(&llm_with_key, |_| None));
     }
 
     #[test]
@@ -1506,5 +1872,105 @@ mod tests {
 
         llm.grounder.as_mut().unwrap().model = String::new();
         assert!(llm.validate().is_err());
+    }
+
+    #[test]
+    fn reasoning_effort_and_service_tier_validate_map_and_round_trip() {
+        assert_eq!(
+            LLM_REASONING_EFFORTS,
+            &["", "none", "xlow", "low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(LLM_SERVICE_TIERS, &["", "fast", "flex"]);
+
+        // Default leaves both unset and omits them from serialized TOML.
+        let default_cfg = LlmConfig::default();
+        assert_eq!(default_cfg.effective_reasoning_effort(), None);
+        assert_eq!(default_cfg.request_service_tier(), None);
+        default_cfg.validate().unwrap();
+        let default_toml = toml::to_string(&default_cfg).unwrap();
+        assert!(!default_toml.contains("reasoning_effort"));
+        assert!(!default_toml.contains("service_tier"));
+
+        // Legacy TOML missing the new fields deserializes cleanly.
+        let legacy: LlmConfig =
+            toml::from_str("provider = \"openai-compatible\"\nmodel = \"gpt-4o\"\n").unwrap();
+        assert!(legacy.reasoning_effort.is_empty());
+        assert!(legacy.service_tier.is_empty());
+        assert_eq!(legacy.effective_reasoning_effort(), None);
+        assert_eq!(legacy.request_service_tier(), None);
+        legacy.validate().unwrap();
+
+        // All documented reasoning efforts validate and trim cleanly.
+        for &effort in LLM_REASONING_EFFORTS {
+            let cfg = LlmConfig {
+                reasoning_effort: effort.to_owned(),
+                ..LlmConfig::default()
+            };
+            cfg.validate()
+                .unwrap_or_else(|e| panic!("effort `{effort}` failed validate: {e:#}"));
+            let expected = (!effort.is_empty()).then_some(effort);
+            assert_eq!(cfg.effective_reasoning_effort(), expected);
+        }
+        let padded = LlmConfig {
+            reasoning_effort: "  xhigh  ".to_owned(),
+            ..LlmConfig::default()
+        };
+        assert_eq!(padded.effective_reasoning_effort(), Some("xhigh"));
+        padded.validate().unwrap();
+
+        for bad_effort in ["ultra", "HIGH", "fast", "low\n"] {
+            let cfg = LlmConfig {
+                reasoning_effort: bad_effort.to_owned(),
+                ..LlmConfig::default()
+            };
+            assert!(
+                cfg.validate().is_err(),
+                "expected invalid reasoning_effort `{bad_effort}` to fail validate"
+            );
+        }
+
+        // Service tiers validate and map "fast" -> "priority", "" / "default" -> None.
+        for (raw, expected) in [
+            ("", None),
+            ("default", None),
+            ("fast", Some("priority")),
+            ("priority", Some("priority")),
+            ("flex", Some("flex")),
+        ] {
+            let cfg = LlmConfig {
+                service_tier: raw.to_owned(),
+                ..LlmConfig::default()
+            };
+            cfg.validate()
+                .unwrap_or_else(|e| panic!("service_tier `{raw}` failed validate: {e:#}"));
+            assert_eq!(cfg.request_service_tier(), expected);
+        }
+
+        for bad_tier in ["turbo", "Fast", "priority\n", "standard"] {
+            let cfg = LlmConfig {
+                service_tier: bad_tier.to_owned(),
+                ..LlmConfig::default()
+            };
+            assert!(
+                cfg.validate().is_err(),
+                "expected invalid service_tier `{bad_tier}` to fail validate"
+            );
+        }
+
+        // TOML round-trip and Debug formatting preserve non-empty values.
+        let tuned = LlmConfig {
+            reasoning_effort: "xhigh".to_owned(),
+            service_tier: "fast".to_owned(),
+            ..LlmConfig::default()
+        };
+        tuned.validate().unwrap();
+        let serialized = toml::to_string(&tuned).unwrap();
+        assert!(serialized.contains("reasoning_effort = \"xhigh\""));
+        assert!(serialized.contains("service_tier = \"fast\""));
+        let parsed: LlmConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(parsed, tuned);
+        let dbg = format!("{tuned:?}");
+        assert!(dbg.contains("reasoning_effort: \"xhigh\""));
+        assert!(dbg.contains("service_tier: \"fast\""));
     }
 }

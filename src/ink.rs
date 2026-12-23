@@ -814,6 +814,8 @@ pub struct Ink {
     positions: HashMap<String, Point>,
     shapes: Vec<Value>,
     status: Option<(String, Tone)>,
+    default_ttl: Option<Duration>,
+    last_updated_at: Option<Instant>,
 }
 
 /// The part of the video an overlay surface shows, in video pixels.
@@ -857,6 +859,11 @@ pub fn is_drawing(kind: &str) -> bool {
     )
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn x11_caption_text(raw: &str) -> &str {
+    raw.strip_prefix("@label ").unwrap_or(raw)
+}
+
 pub fn is_reply(cmd: &Value) -> bool {
     let Some(kind) = cmd["type"].as_str() else {
         return false;
@@ -882,6 +889,8 @@ impl Ink {
             positions: HashMap::new(),
             shapes: vec![],
             status: None,
+            default_ttl: None,
+            last_updated_at: None,
         }
     }
 
@@ -890,6 +899,52 @@ impl Ink {
             && self.items.is_empty()
             && self.shapes.is_empty()
             && self.status.is_none()
+    }
+
+    fn has_annotations(&self) -> bool {
+        self.base_raster.is_some() || !self.items.is_empty() || !self.shapes.is_empty()
+    }
+
+    fn clear_annotations(&mut self) {
+        self.base_raster = None;
+        self.base_replies = None;
+        self.items.clear();
+        self.positions.clear();
+        self.shapes.clear();
+        self.can_stack = false;
+        self.last_updated_at = None;
+    }
+
+    /// Configure the default auto-expiry TTL for overlay annotations (`None` disables auto-expiry).
+    #[allow(dead_code)]
+    pub fn set_default_ttl(&mut self, ttl: Option<Duration>) {
+        self.default_ttl = ttl;
+    }
+
+    /// Return the instant when the current overlay annotations will expire, if TTL is enabled
+    /// and at least one annotation is present.
+    #[allow(dead_code)]
+    pub fn next_expiry(&self) -> Option<Instant> {
+        if !self.has_annotations() {
+            return None;
+        }
+        let ttl = self.default_ttl?;
+        let updated = self.last_updated_at?;
+        updated.checked_add(ttl)
+    }
+
+    /// Clear all active overlay annotations when their TTL has elapsed at `now`.
+    /// Returns `true` if expired annotations were removed.
+    #[allow(dead_code)]
+    pub fn prune_expired(&mut self, now: Instant) -> bool {
+        let Some(expiry) = self.next_expiry() else {
+            return false;
+        };
+        if now < expiry {
+            return false;
+        }
+        self.clear_annotations();
+        true
     }
 
     #[cfg(target_os = "linux")]
@@ -911,7 +966,9 @@ impl Ink {
 
     pub fn reset(&mut self) {
         let typewriter = self.typewriter;
+        let default_ttl = self.default_ttl;
         *self = Self::with_typewriter(self.width as u32, self.height as u32, typewriter);
+        self.default_ttl = default_ttl;
     }
 
     pub fn set_status(&mut self, text: String, tone: Tone) {
@@ -920,31 +977,39 @@ impl Ink {
     }
 
     pub fn apply(&mut self, cmd: &Value) -> Result<bool> {
-        self.apply_inner(cmd, self.typewriter.then(Instant::now))
+        self.apply_inner(cmd, Instant::now())
     }
 
     #[cfg(test)]
     pub(crate) fn apply_at(&mut self, cmd: &Value, now: Instant) -> Result<bool> {
-        self.apply_inner(cmd, self.typewriter.then_some(now))
+        self.apply_inner(cmd, now)
     }
 
-    fn apply_inner(&mut self, cmd: &Value, now: Option<Instant>) -> Result<bool> {
+    fn apply_inner(&mut self, cmd: &Value, recorded_at: Instant) -> Result<bool> {
         let kind = cmd["type"].as_str().context("Missing drawing type")?;
         ensure!(is_drawing(kind), "Unsupported drawing type");
         let short = kind.rsplit('.').next().unwrap_or_default();
+        let reveal_now = self.typewriter.then_some(recorded_at);
         match short {
             "clear" => {
-                self.base_raster = None;
-                self.base_replies = None;
-                self.items.clear();
-                self.positions.clear();
-                self.shapes.clear();
+                self.clear_annotations();
             }
-            "ink" => return self.draw_ink(cmd, cmd["tool"].as_str().unwrap_or("pen"), now),
+            "ink" => {
+                let cleared =
+                    self.draw_ink(cmd, cmd["tool"].as_str().unwrap_or("pen"), reveal_now)?;
+                self.last_updated_at = self.has_annotations().then_some(recorded_at);
+                return Ok(cleared);
+            }
             "pen" | "pen2" | "pen3" | "pen4" | "pen5" | "pen6" | "pen7" | "eraser" => {
-                return self.draw_ink(cmd, short, now);
+                let cleared = self.draw_ink(cmd, short, reveal_now)?;
+                self.last_updated_at = self.has_annotations().then_some(recorded_at);
+                return Ok(cleared);
             }
-            "text1" if cmd["points"].is_array() => return self.draw_ink(cmd, short, now),
+            "text1" if cmd["points"].is_array() => {
+                let cleared = self.draw_ink(cmd, short, reveal_now)?;
+                self.last_updated_at = self.has_annotations().then_some(recorded_at);
+                return Ok(cleared);
+            }
             _ => {
                 // Validate before storing a shape that must be replayable on every redraw.
                 let mut scratch =
@@ -957,10 +1022,67 @@ impl Ink {
                     self.shapes.remove(0);
                 }
                 self.shapes.push(cmd.clone());
+                self.last_updated_at = Some(recorded_at);
             }
         }
         self.can_stack = false;
         Ok(short == "clear")
+    }
+
+    // The ink protocol draws boxes as closed pen paths. Only infer a label
+    // inside an intact rectangle, never from the bounds of an arrow, line, or
+    // retraced open corner. For nested boxes, prefer the innermost containing
+    // box (breaking ties by most recently drawn).
+    #[cfg(target_os = "linux")]
+    fn label_box(&self, x: f32, y: f32) -> Option<Rect> {
+        let mut best: Option<(f32, Rect)> = None;
+        for item in self.items.iter().rev() {
+            let InkItem::Pen(stroke) = item else {
+                continue;
+            };
+            let rect = stroke.path.bounds();
+            let points = stroke.path.points();
+            if !stroke.erasers.is_empty()
+                || x <= rect.left()
+                || x >= rect.right()
+                || y <= rect.top()
+                || y >= rect.bottom()
+                || points.len() < 5
+                || points.first() != points.last()
+                || !points.windows(2).all(|pair| {
+                    let (a, b) = (pair[0], pair[1]);
+                    (a.x == b.x && (a.x == rect.left() || a.x == rect.right()))
+                        || (a.y == b.y && (a.y == rect.top() || a.y == rect.bottom()))
+                })
+            {
+                continue;
+            }
+            // A closed boundary path encloses |W| * width * height area.
+            // Requiring |2 * signed_area| >= width * height guarantees winding
+            // number |W| >= 1, rejecting retraced L/C shapes with missing sides.
+            let (ox, oy) = (f64::from(rect.left()), f64::from(rect.top()));
+            let twice_area: f64 = points
+                .windows(2)
+                .map(|pair| {
+                    let (ax, ay) = (f64::from(pair[0].x) - ox, f64::from(pair[0].y) - oy);
+                    let (bx, by) = (f64::from(pair[1].x) - ox, f64::from(pair[1].y) - oy);
+                    ax * by - bx * ay
+                })
+                .sum();
+            let box_area = f64::from(rect.width()) * f64::from(rect.height());
+            if twice_area.abs() < box_area {
+                continue;
+            }
+            let inset = stroke.width / 2. + 1.;
+            let Some(inner) = rect.inset(inset, inset) else {
+                continue;
+            };
+            let area = rect.width() * rect.height();
+            if best.is_none_or(|(best_area, _)| area < best_area) {
+                best = Some((area, inner));
+            }
+        }
+        best.map(|(_, rect)| rect)
     }
 
     #[cfg(target_os = "linux")]
@@ -970,7 +1092,7 @@ impl Ink {
         layout: &crate::backend::x11::Layout,
     ) -> Result<Option<&'a str>> {
         let raw = cmd["text"].as_str().context("Missing ink text")?;
-        let text = raw.strip_prefix("@label ").unwrap_or(raw);
+        let text = x11_caption_text(raw);
         ensure!(
             !text.trim().is_empty() && !text.contains('\0') && text.len() <= 65536,
             "Invalid ink text"
@@ -982,7 +1104,7 @@ impl Ink {
         };
         let (x, y) = path[0];
         self.positions.insert("text1".into(), *path.last().unwrap());
-        if raw == text || x < 0. || y < 0. {
+        if x < 0. || y < 0. {
             return Ok(Some(text));
         }
         let cursor = crate::cursor::Cursor {
@@ -1000,6 +1122,29 @@ impl Ink {
         else {
             return Ok(Some(text));
         };
+        let scale = f64::from(layout.screen.height) / f64::from(layout.bounds.height);
+        if let Some(area) = self.label_box(x as f32, y as f32) {
+            // A box can straddle two displays or a gap. Center its label on
+            // the part of the box visible on the output containing the point.
+            let (left, top) = layout.video_point((rect.x, rect.y));
+            let (right, bottom) =
+                layout.video_point((rect.x + rect.width as i32, rect.y + rect.height as i32));
+            let color = Color::parse(cmd["color"].as_str().unwrap_or("primary"));
+            if let Some(output) =
+                Rect::from_ltrb(left as f32, top as f32, right as f32, bottom as f32)
+                && let Some(area) = area.intersect(&output)
+                && let Some(card) = Card::diagram_label(text, color, area, scale as f32)?
+            {
+                self.items.push(InkItem::Card(card));
+                self.can_stack = false;
+                self.last_updated_at = Some(Instant::now());
+                self.compact_if_needed()?;
+                return Ok(None);
+            }
+        }
+        if raw == text {
+            return Ok(Some(text));
+        }
         // Keep a short, intentional callout on its target output, including
         // the background padding. Longer labels become floating captions.
         let width = rect.width as i32;
@@ -1014,7 +1159,6 @@ impl Ink {
                 .1
                 .clamp(rect.y + 4, rect.y + height - block.height - 4),
         ));
-        let scale = f64::from(layout.screen.height) / f64::from(layout.bounds.height);
         self.apply(&serde_json::json!({
             "type":"annotations.label", "text":text, "color":cmd["color"], "size": 17.0 * scale, "at":at
         }))?;
@@ -1067,7 +1211,7 @@ impl Ink {
                     }
                     InkItem::Card(card) => {
                         let outcome = card.erase(&path, &eraser)?;
-                        cleared |= outcome != EraseOutcome::Missed;
+                        cleared |= card.is_reply() && outcome != EraseOutcome::Missed;
                         outcome
                     }
                 };
@@ -1117,12 +1261,14 @@ impl Ink {
         if self.base_replies.is_none()
             && self.items[..compact_end]
                 .iter()
-                .any(|item| matches!(item, InkItem::Card(_)))
+                .any(|item| matches!(item, InkItem::Card(card) if card.is_reply()))
         {
             self.base_replies = Some(self.surface()?);
         }
         for item in self.items.drain(..compact_end) {
-            if let (InkItem::Card(card), Some(coverage)) = (&item, &mut self.base_replies) {
+            if let (InkItem::Card(card), Some(coverage)) = (&item, &mut self.base_replies)
+                && card.is_reply()
+            {
                 let bounds = card.bounds();
                 let mask = card.coverage()?;
                 coverage.draw_pixmap(
@@ -2806,6 +2952,83 @@ mod tests {
             t0,
         )?;
         assert!(ink.reveal_end(t0).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn ttl_disabled_by_default_never_expires_annotations() -> Result<()> {
+        let t0 = Instant::now();
+        let mut ink = Ink::new(640, 360);
+        ink.apply_at(
+            &json!({"type":"pen","color":"cyan","size":6,"points":[[20,20],[120,80]]}),
+            t0,
+        )?;
+        assert!(!ink.is_empty());
+        assert_eq!(ink.next_expiry(), None);
+        assert!(!ink.prune_expired(t0 + Duration::from_secs(3600)));
+        assert!(!ink.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn ttl_preserves_before_expiry_prunes_after_expiry_and_refreshes_on_new_annotation()
+    -> Result<()> {
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(5);
+        let mut ink = Ink::new(640, 360);
+        ink.set_default_ttl(Some(ttl));
+
+        // Empty canvas has no pending expiry and prune is a no-op.
+        assert_eq!(ink.next_expiry(), None);
+        assert!(!ink.prune_expired(t0));
+
+        // Draw a shape at t0: stays alive before t0 + 5s.
+        ink.apply_at(
+            &json!({"type":"annotations.box","x":40,"y":40,"width":120,"height":80}),
+            t0,
+        )?;
+        assert!(!ink.is_empty());
+        assert_eq!(ink.next_expiry(), Some(t0 + ttl));
+        assert!(!ink.prune_expired(t0 + Duration::from_secs(4)));
+        assert!(!ink.is_empty());
+
+        // New annotation at t0 + 3s refreshes the expiry window to t0 + 8s.
+        let t1 = t0 + Duration::from_secs(3);
+        ink.apply_at(
+            &json!({"type":"text1","color":"cyan","size":24,"points":[[80,140]],"text":"refresh"}),
+            t1,
+        )?;
+        assert_eq!(ink.next_expiry(), Some(t1 + ttl));
+        // Past the original t0 + 5s deadline, annotations must still be retained.
+        assert!(!ink.prune_expired(t0 + Duration::from_secs(6)));
+        assert!(!ink.is_empty());
+
+        // At t1 + 5s, prune_expired clears all annotations and returns true.
+        assert!(ink.prune_expired(t1 + ttl));
+        assert!(ink.is_empty());
+        assert_eq!(ink.next_expiry(), None);
+        // Subsequent prune after clearing returns false.
+        assert!(!ink.prune_expired(t1 + ttl + Duration::from_secs(1)));
+
+        // Disabling TTL prevents expiration even for newly drawn strokes; reset preserves TTL config.
+        let t2 = t1 + Duration::from_secs(10);
+        ink.apply_at(
+            &json!({"type":"pen","color":"orange","size":5,"points":[[10,10],[60,60]]}),
+            t2,
+        )?;
+        assert_eq!(ink.next_expiry(), Some(t2 + ttl));
+        ink.reset();
+        assert!(ink.is_empty());
+        assert_eq!(ink.next_expiry(), None);
+        ink.apply_at(
+            &json!({"type":"pen","color":"orange","size":5,"points":[[10,10],[60,60]]}),
+            t2,
+        )?;
+        assert_eq!(ink.next_expiry(), Some(t2 + ttl));
+        ink.set_default_ttl(None);
+        assert_eq!(ink.next_expiry(), None);
+        assert!(!ink.prune_expired(t2 + Duration::from_secs(600)));
+        assert!(!ink.is_empty());
         Ok(())
     }
 }

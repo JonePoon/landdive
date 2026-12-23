@@ -20,6 +20,7 @@ use crate::{
     config::ReviewChange,
     demo,
     frame::{FrameEncoding, VideoFrame},
+    ice::{IceState, IceTracker},
     ink::{self, Tone},
     options::{Options, Transport},
     protocol::{self, Screen, Trace},
@@ -39,6 +40,9 @@ pub enum ConnectionState {
 }
 
 pub const DEFAULT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+const CAPTURE_RETRY_BASE: Duration = Duration::from_millis(150);
+const CAPTURE_RETRY_MAX: Duration = Duration::from_secs(1);
+const CAPTURE_OUTAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfirmRequest {
@@ -269,6 +273,7 @@ impl Drop for ConfirmGuard<'_> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlCommand {
+    BarInput,
     SubmitText(String),
     PlannerReview(ReviewChange),
     UpdateSessionContext(String),
@@ -451,6 +456,8 @@ pub struct Peer {
 
 pub struct Session<'a> {
     opts: &'a Options,
+    // None while the serial command executor is busy.
+    last_activity: Mutex<Option<tokio::time::Instant>>,
     trace: &'a Trace,
     start: Instant,
     outgoing: mpsc::Sender<Packet>,
@@ -460,6 +467,8 @@ pub struct Session<'a> {
     speech: tokio::sync::Mutex<Option<Readback>>,
     confirm: ConfirmHub,
     confirm_timeout: Duration,
+    startup_timeout: Duration,
+    ice: Arc<Mutex<IceTracker>>,
     disconnected: AtomicBool,
     observer: Option<mpsc::UnboundedSender<SessionEvent>>,
     planner: Option<Box<Planner>>,
@@ -501,6 +510,7 @@ fn pair_inner<'a>(
     });
     let session = Session {
         opts,
+        last_activity: Mutex::new(Some(tokio::time::Instant::now())),
         trace,
         start: Instant::now(),
         outgoing,
@@ -509,6 +519,8 @@ fn pair_inner<'a>(
         speech: tokio::sync::Mutex::new(None),
         confirm: ConfirmHub::default(),
         confirm_timeout: DEFAULT_CONFIRM_TIMEOUT,
+        startup_timeout: Duration::from_secs(8),
+        ice: Arc::new(Mutex::new(IceTracker::default())),
         disconnected: AtomicBool::new(false),
         observer: None,
         planner: allow_skydive_planner
@@ -544,6 +556,19 @@ pub fn log(trace: &Trace, message: &str) {
     trace.record("ui", &json!({"message":message}));
 }
 
+pub(crate) fn suppressed_chrome_bar_log(message: &str) -> bool {
+    [
+        "[SKYDIVE TEXT]",
+        "[SKYDIVE]",
+        "[USER SEND]",
+        "[CONFIRM]",
+        "[PLANNER]",
+        "[STATS]",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(*prefix))
+}
+
 fn marker_text(value: &str) -> String {
     value.replace(
         |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
@@ -558,6 +583,43 @@ pub(crate) fn clear_speech(transport: Transport) {
 }
 
 impl Session<'_> {
+    fn touch(&self) {
+        if self.opts.idle_timeout.is_some()
+            && let Some(last) = self.last_activity.lock().unwrap().as_mut()
+        {
+            *last = tokio::time::Instant::now();
+        }
+    }
+
+    fn set_working(&self, working: bool) {
+        *self.last_activity.lock().unwrap() = (!working).then(tokio::time::Instant::now);
+    }
+
+    // This future belongs to just one session. Returning uses the ordinary
+    // disconnect path, including release of held input and the desktop overlay.
+    async fn idle_disconnect(&self) -> Result<()> {
+        let Some(seconds) = self.opts.idle_timeout else {
+            return std::future::pending().await;
+        };
+        self.ready.subscribe().wait_for(|ready| *ready).await?;
+        self.touch();
+        let limit = Duration::from_secs(u64::from(seconds));
+        loop {
+            let last = *self.last_activity.lock().unwrap();
+            let deadline = last.unwrap_or_else(tokio::time::Instant::now) + limit;
+            if deadline <= tokio::time::Instant::now() {
+                let reason = format!("Disconnected after {seconds}s of inactivity");
+                self.disconnected(&reason);
+                self.notify(SessionEvent::Status {
+                    text: reason,
+                    tone: Tone::Info,
+                });
+                return Ok(());
+            }
+            tokio::time::sleep_until(deadline).await;
+        }
+    }
+
     pub fn with_observer(mut self, observer: mpsc::UnboundedSender<SessionEvent>) -> Self {
         self.observer = Some(observer);
         self
@@ -568,9 +630,20 @@ impl Session<'_> {
         self.planner.is_some()
     }
 
+    pub(crate) fn with_ice_tracker(mut self, ice: Arc<Mutex<IceTracker>>) -> Self {
+        self.ice = ice;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn with_confirm_timeout(mut self, timeout: Duration) -> Self {
         self.confirm_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_startup_timeout(mut self, timeout: Duration) -> Self {
+        self.startup_timeout = timeout;
         self
     }
 
@@ -618,6 +691,9 @@ impl Session<'_> {
     }
 
     fn send_event(&self, permit: mpsc::Permit<'_, Packet>, event: Value) {
+        if event["type"] == "input.text.append" {
+            self.touch();
+        }
         self.trace.record("out", &event);
         permit.send(Packet::Json(json!({"kind":"dc_send","event":event})));
     }
@@ -630,9 +706,13 @@ impl Session<'_> {
             Transport::Rust => FrameEncoding::NativeRaw,
             Transport::Chrome => FrameEncoding::Jpeg,
         };
-        let mut failures = 0;
+        let mut ever_delivered = false;
+        let mut failures: u32 = 0;
+        let mut outage_since: Option<tokio::time::Instant> = None;
+        let mut retry_delay = CAPTURE_RETRY_BASE;
+        let mut notified_stall = false;
         loop {
-            let start = Instant::now();
+            let start = tokio::time::Instant::now();
             let target = capture.wait_target().await?;
             let epoch = target.epoch();
             let revision = banner.revision();
@@ -644,20 +724,46 @@ impl Session<'_> {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => {
                     failures = 0;
+                    outage_since = None;
+                    retry_delay = CAPTURE_RETRY_BASE;
                     continue;
                 }
                 Err(e) => {
                     *self.freshness.delivered.lock().unwrap() = None;
                     failures += 1;
+                    let elapsed = outage_since.get_or_insert(start).elapsed();
                     eprintln!("[CAPTURE] {e:#}");
-                    if failures >= 3 {
-                        return Err(e.context("Screen capture failed three times, disconnecting"));
+                    if !ever_delivered {
+                        if failures >= 3 {
+                            return Err(
+                                e.context("Screen capture failed three times, disconnecting")
+                            );
+                        }
+                    } else if failures >= 3 && elapsed >= CAPTURE_OUTAGE_TIMEOUT {
+                        return Err(e.context(format!(
+                            "Screen capture failed {failures} times over {}s, disconnecting",
+                            elapsed.as_secs()
+                        )));
+                    } else if !notified_stall {
+                        notified_stall = true;
+                        self.notify(SessionEvent::Log(format!(
+                            "Screen capture stalled ({e}), retrying..."
+                        )));
                     }
-                    sleep(Duration::from_millis(150)).await;
+                    let delay = retry_delay;
+                    if ever_delivered {
+                        retry_delay = (retry_delay * 2).min(CAPTURE_RETRY_MAX);
+                    }
+                    tokio::select! {
+                        changed = capture.display_changed() => changed?,
+                        _ = sleep(delay) => {}
+                    }
                     continue;
                 }
             };
             failures = 0;
+            outage_since = None;
+            retry_delay = CAPTURE_RETRY_BASE;
             if capture.banner_revision() != revision {
                 continue;
             }
@@ -678,9 +784,16 @@ impl Session<'_> {
                 },
             ));
             // Dropping an obsolete or failed packet also frees the producer.
-            let _ = timeout(Duration::from_secs(4), delivered)
+            let delivered = timeout(Duration::from_secs(4), delivered)
                 .await
                 .context("Frame delivery stalled")?;
+            if delivered.is_ok() && self.freshness.fresh_epoch().is_some() {
+                ever_delivered = true;
+                if notified_stall {
+                    notified_stall = false;
+                    self.notify(SessionEvent::Log("Screen capture recovered".into()));
+                }
+            }
             tokio::select! {
                 changed = capture.display_changed() => changed?,
                 changed = banner.changed() => changed?,
@@ -697,6 +810,12 @@ impl Session<'_> {
         let mut batch_seq: u64 = 0;
         while let Some(StampedPacket { packet, ingress }) = input.recv().await {
             match packet["kind"].as_str().unwrap_or_default() {
+                "voice_activity" => self.touch(),
+                "ice_state" => {
+                    if let Some(state) = packet["state"].as_str().and_then(IceState::parse) {
+                        self.ice.lock().unwrap().record_state(state);
+                    }
+                }
                 "stats" => stats(self.trace, &packet),
                 "mic_level" => {
                     if let Some(level) = packet["level"].as_f64() {
@@ -711,6 +830,15 @@ impl Session<'_> {
                 "log" => {
                     let message = packet["message"].as_str().unwrap_or_default();
                     log(self.trace, message);
+                    // The page echoes raw data-channel events, text, and periodic
+                    // stats for its debug console. Do not copy these into the
+                    // native bar log while still preserving trace/stdout logging.
+                    if self.opts.bar
+                        && self.opts.transport() == Transport::Chrome
+                        && suppressed_chrome_bar_log(message)
+                    {
+                        continue;
+                    }
                     self.notify(SessionEvent::Log(message.to_owned()));
                 }
                 "fatal" => bail!("{}", packet["message"].as_str().unwrap_or("Media error")),
@@ -737,11 +865,7 @@ impl Session<'_> {
                         }
                     }
                 }
-                "submit_text"
-                    if self.opts.transport() == Transport::Chrome
-                        && self.planner.is_some()
-                        && *self.ready.borrow() =>
-                {
+                "submit_text" if self.opts.ui && self.planner.is_some() && *self.ready.borrow() => {
                     if let Some(text) = packet["text"]
                         .as_str()
                         .map(str::trim)
@@ -783,6 +907,17 @@ impl Session<'_> {
                     let kind = event["type"].as_str().context("Missing event type")?;
                     if kind == "telemetry.frame" {
                         continue;
+                    }
+                    if matches!(
+                        kind,
+                        "computer.label.updated"
+                            | "annotations.clear"
+                            | "input.accepted"
+                            | "computer.safety.started"
+                            | "computer.safety.finished"
+                            | "computer.confirm.cancel"
+                    ) {
+                        self.touch();
                     }
                     let elapsed = self.start.elapsed().as_secs_f64();
                     println!(
@@ -1066,14 +1201,21 @@ impl Session<'_> {
                     for (idx, update) in updates.iter().enumerate() {
                         if update["op"] != "ready" {
                             // A streamed command can span a change of directive.
-                            if self.planner.is_some()
+                            // Deltas may omit the command type, including for waits.
+                            if (self.planner.is_some() || self.opts.idle_timeout.is_some())
                                 && matches!(update["op"].as_str(), Some("begin" | "delta"))
                                 && let Some(id) = update["command_id"].as_str()
                                 && !executed.contains(id)
                             {
-                                streaming
+                                let (_, active) = streaming
                                     .entry(id.to_owned())
-                                    .or_insert_with(|| directive.clone());
+                                    .or_insert_with(|| (directive.clone(), false));
+                                if let Some(kind) = update["command"]["type"].as_str() {
+                                    *active = !matches!(kind, "computer.wait" | "computer.sleep");
+                                }
+                                if *active {
+                                    self.touch();
+                                }
                             }
                             continue;
                         }
@@ -1083,10 +1225,16 @@ impl Session<'_> {
                         if !executed.insert(id.to_owned()) {
                             continue;
                         }
-                        let superseded =
-                            streaming.remove(id).is_some_and(|start| start != directive);
+                        let superseded = streaming
+                            .remove(id)
+                            .is_some_and(|(start, _)| start != directive);
                         let cmd = &update["command"];
                         let kind = cmd["type"].as_str().unwrap_or_default();
+                        let working = self.opts.idle_timeout.is_some()
+                            && !matches!(kind, "computer.wait" | "computer.sleep");
+                        if working {
+                            self.set_working(true);
+                        }
                         stop |= matches!(kind, "computer.stop" | "computer.hangup");
                         let reply = ink::is_reply(cmd);
                         let speech = if ink::is_drawing(kind) {
@@ -1150,17 +1298,41 @@ impl Session<'_> {
                         } else {
                             authorized.map(|_| false)
                         };
+                        if working {
+                            self.set_working(false);
+                        }
                         results.push(protocol::result(id, self.start, result.is_ok()));
-                        if !superseded && let Some(planner) = &self.planner {
-                            let reply_text = if reply { cmd["text"].as_str() } else { None };
-                            if planner.command(
+                        let reply_text = if reply {
+                            // Keep X11 placement instructions out of the planner, bar, logs, and speech.
+                            #[cfg(target_os = "linux")]
+                            {
+                                let strip_x11 = self.opts.replies.is_some()
+                                    || (self.opts.bar && backend.capture.is_x11());
+                                cmd["text"].as_str().map(|text| {
+                                    if strip_x11 {
+                                        ink::x11_caption_text(text)
+                                    } else {
+                                        text
+                                    }
+                                })
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                cmd["text"].as_str()
+                            }
+                        } else {
+                            None
+                        };
+                        if !superseded
+                            && let Some(planner) = &self.planner
+                            && planner.command(
                                 directive.as_deref(),
                                 kind,
                                 result.is_ok(),
                                 reply_text,
-                            ) {
-                                self.refresh_planner_activity(planner).await?;
-                            }
+                            )
+                        {
+                            self.refresh_planner_activity(planner).await?;
                         }
                         match (result, action) {
                             (Err(e), _) => {
@@ -1171,7 +1343,7 @@ impl Session<'_> {
                                 self.notify(SessionEvent::Log(format!(
                                     "Command failed: {message}"
                                 )));
-                                if self.opts.transport() == Transport::Chrome {
+                                if self.opts.ui {
                                     self.send(json!({"kind":"failed","message":message}))
                                         .await?;
                                 }
@@ -1193,17 +1365,17 @@ impl Session<'_> {
                                     format!("Ran @ff {action}")
                                 };
                                 self.notify(SessionEvent::Log(summary.clone()));
-                                if self.opts.transport() == Transport::Chrome {
+                                if self.opts.ui {
                                     self.send(
-                                    json!({"kind":"log","message":format!("[ACTION] {summary}")}),
-                                )
-                                .await?;
+                                        json!({"kind":"log","message":format!("[ACTION] {summary}")}),
+                                    )
+                                    .await?;
                                 } else {
                                     println!("[ACTION] {summary}");
                                 }
                             }
                             (Ok(false), None) if reply => {
-                                let text = cmd["text"].as_str().unwrap_or_default();
+                                let text = reply_text.unwrap_or_default();
                                 if self.opts.transport() == Transport::Rust {
                                     println!("[SKYDIVE TEXT] {}", marker_text(text));
                                 }
@@ -1359,7 +1531,9 @@ impl Session<'_> {
     ) -> Result<()> {
         let mut ready = self.ready.subscribe();
         while let Some(command) = commands.recv().await {
+            self.touch();
             match command {
+                ControlCommand::BarInput => {}
                 ControlCommand::Disconnect => break,
                 ControlCommand::Mic(enabled) => {
                     self.send(json!({"kind":"mic","enabled":enabled})).await?;
@@ -1458,9 +1632,12 @@ impl Session<'_> {
 
     async fn startup(&self) -> Result<()> {
         let mut ready = self.ready.subscribe();
-        timeout(Duration::from_secs(8), ready.wait_for(|r| *r))
+        timeout(self.startup_timeout, ready.wait_for(|r| *r))
             .await
-            .context("No session.created message within 8 seconds")??;
+            .map_err(|_| {
+                let base = "No session.created message within 8 seconds";
+                anyhow!("{}", self.ice.lock().unwrap().format_startup_error(base))
+            })??;
         std::future::pending().await
     }
 
@@ -1522,6 +1699,7 @@ impl Session<'_> {
             result = self.frames() => result,
             Some(result) = futures_util::future::OptionFuture::from(planning) => result,
             result = self.startup(), if self.opts.transport()==Transport::Rust => result,
+            result = self.idle_disconnect(), if self.opts.idle_timeout.is_some() => result,
             result = self.terminal(renderer), if self.opts.interactive => result,
             result = control_fut, if has_control => result,
         }
@@ -2352,9 +2530,145 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn control_channel_dispatches_text_overlay_clear_and_disconnect() -> Result<()> {
-        let opts = Options::parse_from(["freefall", "--bar"]);
+    async fn idle_timeout_disconnects_with_frames_still_flowing() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar", "--idle-timeout", "1"]);
+        assert!(opts.limit().is_none());
         let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+        let (tx, mut logs) = mpsc::unbounded_channel();
+        let session = session.with_observer(tx);
+        let driver = async {
+            receive(&peer, json!({"type":"session.created"})).await?;
+            let mut frames = 0;
+            while let Some(packet) = peer.outgoing.recv().await {
+                if let Packet::Frame(_, sent) = packet {
+                    sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                    frames += 1;
+                }
+            }
+            assert!(frames > 0);
+            Ok::<(), anyhow::Error>(())
+        };
+        let start = Instant::now();
+        timeout(Duration::from_secs(4), async {
+            tokio::try_join!(session.run(&mut backend, events), driver)
+        })
+        .await??;
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        assert!(
+            std::iter::from_fn(|| logs.try_recv().ok()).any(|ev| matches!(
+                ev,
+                SessionEvent::Status { text, tone: Tone::Info } if text.contains("inactivity")
+            ))
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_restarts_only_for_session_activity() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar", "--idle-timeout", "180"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (session, events, peer) = pair(&opts, &trace, &backend.capture);
+        let (commands, work) = mpsc::channel(8);
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
+        let renderer = backend.renderer.clone();
+        let screen = backend.screen;
+        let run = async {
+            tokio::select! {
+                result = session.receive(events, commands) => result,
+                result = session.control(ctrl_rx, renderer, screen) => result,
+                result = session.commands(&mut backend, work, true) => result,
+                result = session.idle_disconnect() => result,
+            }
+        };
+        tokio::pin!(run);
+        // Waiting for a connection must not eat into the first idle period.
+        assert!(timeout(Duration::from_secs(200), &mut run).await.is_err());
+        let pause = Duration::from_secs(179);
+        receive(&peer, json!({"type":"session.created"})).await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        // An action can span multiple idle periods. Count from its completion.
+        session.set_working(true);
+        session.touch();
+        assert!(timeout(Duration::from_secs(400), &mut run).await.is_err());
+        session.set_working(false);
+        assert!(timeout(pause, &mut run).await.is_err());
+        peer.incoming.send(json!({"kind":"voice_activity"})).await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        ctrl_tx.send(ControlCommand::BarInput).await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        ctrl_tx
+            .send(ControlCommand::SubmitText("Hello".into()))
+            .await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        receive(
+            &peer,
+            json!({"type":"computer.commands","updates":[
+                {"op":"begin","command_id":"a","command":{"type":"computer.move"}}
+            ]}),
+        )
+        .await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        receive(
+            &peer,
+            json!({"type":"computer.commands","updates":[{"op":"delta","command_id":"a"}]}),
+        )
+        .await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        receive(
+            &peer,
+            json!({"type":"computer.commands","updates":[
+                {"op":"ready","command_id":"a","command":{"type":"computer.move","x":10,"y":20}}
+            ]}),
+        )
+        .await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        receive(&peer, json!({"type":"computer.safety.started"})).await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        receive(
+            &peer,
+            json!({"type":"computer.safety.finished","outcome":"allowed"}),
+        )
+        .await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        receive(&peer, json!({"type":"computer.confirm.cancel"})).await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        peer.incoming
+            .send(json!({"kind":"stats","audio_tx":123}))
+            .await?;
+        peer.incoming
+            .send(json!({"kind":"mic_level","level":0.2}))
+            .await?;
+        receive(&peer, json!({"type":"telemetry.frame"})).await?;
+        receive(
+            &peer,
+            json!({"type":"computer.commands","updates":[
+                {"op":"begin","command_id":"b","command":{"type":"computer.wait"}},
+                {"op":"delta","command_id":"b"},
+                {"op":"ready","command_id":"b","command":{"type":"computer.wait","ms":10}}
+            ]}),
+        )
+        .await?;
+        timeout(Duration::from_secs(2), &mut run).await??;
+        assert!(session.disconnected.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn control_channel_dispatches_text_overlay_clear_and_disconnect() -> Result<()> {
+        for transport in ["rust", "chrome"] {
+            check_bar_controls(transport).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_bar_controls(transport: &str) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let trace_path = dir.path().join("trace.jsonl");
+        let opts = Options::parse_from(["freefall", "--bar", "--transport", transport]);
+        let trace = Trace::open(Some(&trace_path))?;
         let mut backend = Backend::open(&opts).await?;
         let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
         let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
@@ -2362,6 +2676,24 @@ mod tests {
         let session = session.with_observer(obs_tx);
 
         let driver = async {
+            if transport == "chrome" {
+                for message in [
+                    "[SKYDIVE TEXT] private-test",
+                    "[SKYDIVE] private-test",
+                    "[USER SEND] private-test",
+                    "[CONFIRM] private-test",
+                    "[PLANNER] private-test",
+                    "[STATS] private-test",
+                    "[RTC] Selected transport: tcp",
+                    "[PC] state=failed",
+                    "[JS REJECT] SDP error",
+                    "[ICE] warning: gathering failed",
+                ] {
+                    peer.incoming
+                        .send(json!({"kind":"log","message":message}))
+                        .await?;
+                }
+            }
             receive(&peer, json!({"type":"session.created"})).await?;
             let Packet::Frame(_, sent) = peer.outgoing.recv().await.unwrap() else {
                 panic!("expected initial frame")
@@ -2389,12 +2721,15 @@ mod tests {
                     {"op":"ready","command_id":"r1","command":{
                         "type":"computer.ink","tool":"text1","color":"cyan",
                         "points":["100,100"],"text":"Look on the left"
+                    }},
+                    {"op":"ready","command_id":"bad1","command":{
+                        "type":"computer.click","x":99999,"y":99999
                     }}
                 ]}),
             )
             .await?;
 
-            // Wait for command acknowledgment so we know the reply was processed.
+            // Wait for command acknowledgment and verify no UI-only "failed" echo is sent under --bar.
             loop {
                 match peer.outgoing.recv().await.context("No ack")? {
                     Packet::Frame(_, sent) => {
@@ -2403,7 +2738,16 @@ mod tests {
                     Packet::Json(msg) if msg["event"]["type"] == "computer.command.results" => {
                         break;
                     }
-                    Packet::Json(_) => {}
+                    Packet::Json(msg) => {
+                        assert_ne!(
+                            msg["kind"], "failed",
+                            "UI-only failed packet must not be sent under --bar: {msg}"
+                        );
+                        assert_ne!(
+                            msg["kind"], "log",
+                            "UI-only log packet must not be sent under --bar: {msg}"
+                        );
+                    }
                 }
             }
 
@@ -2423,8 +2767,13 @@ mod tests {
         let mut saw_connected = false;
         let mut saw_reply = false;
         let mut saw_cleared = false;
+        let mut diagnostics = Vec::new();
         while let Ok(ev) = obs_rx.try_recv() {
             match ev {
+                SessionEvent::Log(line) => {
+                    assert!(!line.contains("private-test"));
+                    diagnostics.push(line);
+                }
                 SessionEvent::State(ConnectionState::Connected) => saw_connected = true,
                 SessionEvent::Reply(text) if text == "Look on the left" => saw_reply = true,
                 SessionEvent::Cleared => saw_cleared = true,
@@ -2434,6 +2783,24 @@ mod tests {
         assert!(saw_connected);
         assert!(saw_reply);
         assert!(saw_cleared);
+        if transport == "chrome" {
+            for expected in [
+                "[RTC] Selected transport: tcp",
+                "[PC] state=failed",
+                "[JS REJECT] SDP error",
+                "[ICE] warning: gathering failed",
+            ] {
+                assert!(
+                    diagnostics.iter().any(|line| line == expected),
+                    "{expected}"
+                );
+            }
+            let trace_text = std::fs::read_to_string(&trace_path)?;
+            assert!(
+                trace_text.contains("[STATS] private-test"),
+                "suppressed bar [STATS] must still be logged to trace: {trace_text}"
+            );
+        }
         Ok(())
     }
 
@@ -3510,6 +3877,355 @@ mod tests {
             tokio::try_join!(session.run(&mut backend, events), driver)
         })
         .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_timeout_surfaces_passive_tcp_diagnostic_for_native_peer() -> Result<()> {
+        let opts = Options::parse_from(["freefall"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let ice = Arc::new(Mutex::new(IceTracker::default()));
+        ice.lock().unwrap().record_remote_sdp(concat!(
+            "a=candidate:1 1 udp 2130706431 198.51.100.10 54321 typ host\r\n",
+            "a=candidate:2 1 TCP 1518280447 198.51.100.10 443 typ host tcptype passive\r\n",
+        ));
+
+        let (session, events, peer) = pair(&opts, &trace, &backend.capture);
+        let session = session
+            .with_ice_tracker(Arc::clone(&ice))
+            .with_startup_timeout(Duration::from_millis(40));
+
+        let driver = async {
+            peer.incoming
+                .send(json!({"kind": "ice_state", "state": "checking"}))
+                .await?;
+            // Keep incoming open until startup timeout expires.
+            std::future::pending::<Result<()>>().await
+        };
+
+        let result = tokio::select! {
+            res = session.run(&mut backend, events) => res,
+            res = driver => res,
+        };
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("No session.created message within 8 seconds"));
+        assert!(err.contains("last ICE state: checking"));
+        assert!(err.contains("UDP and passive TCP"));
+        assert!(err.contains("UDP only"));
+        assert!(err.contains("--ui"));
+        assert!(err.contains("Chromium"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_timeout_after_ice_connected_omits_tcp_hint_and_healthy_session_stays_silent()
+    -> Result<()> {
+        let udp_and_tcp = concat!(
+            "a=candidate:1 1 udp 2130706431 198.51.100.10 54321 typ host\r\n",
+            "a=candidate:2 1 tcp 1518280447 198.51.100.10 443 typ host tcptype passive\r\n",
+        );
+
+        // 1. Timeout when ICE already connected -> reports state without TCP workaround hint.
+        let opts = Options::parse_from(["freefall"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let ice = Arc::new(Mutex::new(IceTracker::default()));
+        ice.lock().unwrap().record_remote_sdp(udp_and_tcp);
+        let (session, events, peer) = pair(&opts, &trace, &backend.capture);
+        let session = session
+            .with_ice_tracker(Arc::clone(&ice))
+            .with_startup_timeout(Duration::from_millis(40));
+
+        let result = tokio::select! {
+            res = session.run(&mut backend, events) => res,
+            res = async {
+                peer.incoming
+                    .send(json!({"kind": "ice_state", "state": "checking"}))
+                    .await?;
+                peer.incoming
+                    .send(json!({"kind": "ice_state", "state": "connected"}))
+                    .await?;
+                std::future::pending::<Result<()>>().await
+            } => res,
+        };
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("last ICE state: connected"));
+        assert!(!err.contains("UDP only"));
+        assert!(!err.contains("--ui"));
+
+        // 2. Healthy connection with passive TCP candidates emits zero ICE warnings.
+        let mut backend = Backend::open(&opts).await?;
+        let ice = Arc::new(Mutex::new(IceTracker::default()));
+        ice.lock().unwrap().record_remote_sdp(udp_and_tcp);
+        let (observer_tx, mut observer_rx) = mpsc::unbounded_channel();
+        let (session, events, peer) = pair(&opts, &trace, &backend.capture);
+        let session = session
+            .with_observer(observer_tx)
+            .with_ice_tracker(Arc::clone(&ice))
+            .with_startup_timeout(Duration::from_secs(2));
+
+        let driver = async {
+            peer.incoming
+                .send(json!({"kind": "ice_state", "state": "checking"}))
+                .await?;
+            peer.incoming
+                .send(json!({"kind": "ice_state", "state": "connected"}))
+                .await?;
+            receive(&peer, json!({"type": "session.created"})).await?;
+            peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::try_join!(session.run(&mut backend, events), driver)?;
+
+        let mut logs = Vec::new();
+        while let Ok(ev) = observer_rx.try_recv() {
+            if let SessionEvent::Log(msg) = ev {
+                logs.push(msg);
+            }
+        }
+        assert!(
+            logs.iter()
+                .all(|msg| !msg.contains("ICE") && !msg.contains("TCP") && !msg.contains("--ui")),
+            "healthy session must not emit ICE diagnostics: {logs:?}"
+        );
+        Ok(())
+    }
+
+    async fn deliver_raw_frame(
+        requests: &mut mpsc::Receiver<crate::renderer::Request>,
+        peer: &mut Peer,
+        image: &image::RgbImage,
+    ) -> Result<()> {
+        let Some(crate::renderer::Request::RawFrame(reply)) = requests.recv().await else {
+            bail!("expected raw frame request");
+        };
+        reply.send(Ok(image.clone())).unwrap();
+        let Some(Packet::Frame(_, delivery)) = peer.outgoing.recv().await else {
+            bail!("expected video frame");
+        };
+        delivery
+            .transmit(async { Ok::<_, anyhow::Error>(()) })
+            .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mid_session_capture_stall_retries_with_backoff_blocks_input_and_recovers() -> Result<()>
+    {
+        use crate::renderer::Request;
+        let opts = Options::parse_from(["landdive", "--fps", "10"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let plain = image::RgbImage::from_pixel(1280, 720, image::Rgb([20, 24, 32]));
+        let (renderer, mut requests) = Renderer::channel();
+        let (input_renderer, mut input_requests) = Renderer::channel();
+        let applied_clicks = Arc::new(AtomicUsize::new(0));
+        let clicks = applied_clicks.clone();
+        let input_task = tokio::spawn(async move {
+            while let Some(req) = input_requests.recv().await {
+                match req {
+                    Request::Apply(_, reply) => {
+                        clicks.fetch_add(1, Ordering::Relaxed);
+                        let _ = reply.send(Ok(crate::renderer::Applied {
+                            step: 2,
+                            cleared: false,
+                        }));
+                    }
+                    Request::Status(_, _, reply) | Request::Reset(reply) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        backend.renderer = Some(input_renderer);
+        backend.capture = Capture::new(Source::Sandbox(renderer));
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+        let session = session.with_observer(obs_tx);
+
+        let driver = async {
+            receive(&peer, json!({"type": "session.created"})).await?;
+            deliver_raw_frame(&mut requests, &mut peer, &plain).await?;
+
+            let mut fail_times = Vec::new();
+            for attempt in 1..=4 {
+                let Some(Request::RawFrame(reply)) = requests.recv().await else {
+                    bail!("expected retry request {attempt}");
+                };
+                fail_times.push(tokio::time::Instant::now());
+                reply
+                    .send(Err(anyhow::anyhow!("transient stall {attempt}")))
+                    .unwrap();
+                if attempt == 2 {
+                    tokio::task::yield_now().await;
+                    receive(
+                        &peer,
+                        json!({"type": "computer.commands", "updates": [
+                            {"op": "ready", "command_id": "during-stall", "command": {"type": "computer.click", "x": 310, "y": 360}}
+                        ]}),
+                    )
+                    .await?;
+                    let results = next_command_results(&mut peer).await?;
+                    assert_eq!(results[0]["command_id"], "during-stall");
+                    assert_eq!(results[0]["status"], "failed");
+                    assert_eq!(applied_clicks.load(Ordering::Relaxed), 0);
+                }
+            }
+            assert!(
+                fail_times[3].duration_since(fail_times[2])
+                    > fail_times[1].duration_since(fail_times[0]),
+                "expected exponential backoff: {fail_times:?}"
+            );
+
+            deliver_raw_frame(&mut requests, &mut peer, &plain).await?;
+            receive(
+                &peer,
+                json!({"type": "computer.commands", "updates": [
+                    {"op": "ready", "command_id": "after-recovery", "command": {"type": "computer.click", "x": 310, "y": 360}}
+                ]}),
+            )
+            .await?;
+            let results = next_command_results(&mut peer).await?;
+            assert_eq!(results[0]["command_id"], "after-recovery");
+            assert_eq!(results[0]["status"], "succeeded");
+            peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+            Ok::<(), anyhow::Error>(())
+        };
+
+        tokio::try_join!(session.run(&mut backend, events), driver)?;
+        input_task.abort();
+        assert_eq!(backend.step, 2);
+        assert_eq!(applied_clicks.load(Ordering::Relaxed), 1);
+        let logs: Vec<String> = std::iter::from_fn(|| obs_rx.try_recv().ok())
+            .filter_map(|ev| match ev {
+                SessionEvent::Log(msg) => Some(msg),
+                _ => None,
+            })
+            .collect();
+        assert!(logs.iter().any(|m| m.contains("Screen capture stalled")));
+        assert!(logs.iter().any(|m| m == "Screen capture recovered"));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sustained_mid_session_capture_outage_disconnects_after_grace_window() -> Result<()> {
+        use crate::renderer::Request;
+        let opts = Options::parse_from(["landdive", "--fps", "10"]);
+        let trace = Trace::default();
+        let plain = image::RgbImage::from_pixel(1280, 720, image::Rgb([20, 24, 32]));
+        let (renderer, mut requests) = Renderer::channel();
+        let capture = Capture::new(Source::Sandbox(renderer));
+        let (session, _, mut peer) = pair(&opts, &trace, &capture);
+        let frames = session.frames();
+        tokio::pin!(frames);
+
+        tokio::select! {
+            res = &mut frames => bail!("unexpected early exit: {res:?}"),
+            res = deliver_raw_frame(&mut requests, &mut peer, &plain) => res?,
+        }
+
+        let outage_start = tokio::time::Instant::now();
+        let mut failures = 0usize;
+        let err = loop {
+            tokio::select! {
+                res = &mut frames => break res.unwrap_err(),
+                req = requests.recv() => {
+                    let Some(Request::RawFrame(reply)) = req else {
+                        bail!("renderer closed");
+                    };
+                    failures += 1;
+                    reply.send(Err(anyhow::anyhow!("compositor gone"))).unwrap();
+                }
+                pkt = peer.outgoing.recv() => {
+                    if pkt.is_some() {
+                        bail!("must never send stale or placeholder frame during outage");
+                    }
+                }
+            }
+        };
+        let elapsed = outage_start.elapsed();
+        assert!(failures > 3, "expected retries past 3, got {failures}");
+        assert!(
+            elapsed >= Duration::from_secs(10) && elapsed < Duration::from_secs(15),
+            "{elapsed:?}"
+        );
+        assert!(err.to_string().contains("Screen capture failed"), "{err:#}");
+        assert_eq!(err.root_cause().to_string(), "compositor gone");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ios_text_view_reports_command_results_and_forwards_replies() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--mode", "ios", "--ios-view", "text"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (observer_tx, mut observer_rx) = mpsc::unbounded_channel();
+        let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+        let session = session.with_observer(observer_tx);
+        session.freshness.record_delivery(0);
+
+        let (tx, rx) = mpsc::channel(4);
+        receive(&peer, json!({"type": "session.created"})).await?;
+        receive(
+            &peer,
+            json!({
+                "type": "computer.commands",
+                "updates": [
+                    {"op": "ready", "command_id": "reply", "command": {"type": "computer.ink", "tool": "text1", "text": "Settings is open", "points": [[10, 10]]}},
+                    {"op": "ready", "command_id": "reply", "command": {"type": "computer.ink", "tool": "text1", "text": "duplicate", "points": [[10, 10]]}},
+                    {"op": "ready", "command_id": "pen", "command": {"type": "computer.ink", "tool": "pen", "points": [[10, 10], [50, 50]]}},
+                    {"op": "ready", "command_id": "empty", "command": {"type": "computer.ink", "tool": "text1", "text": "  ", "points": [[10, 10]]}},
+                    {"op": "ready", "command_id": "clear", "command": {"type": "annotations.clear"}}
+                ]
+            }),
+        )
+        .await?;
+        peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+
+        session.receive(events, tx).await?;
+        session.commands(&mut backend, rx, false).await?;
+
+        let Packet::Json(packet) = peer.outgoing.try_recv()? else {
+            panic!("expected computer.command.results");
+        };
+        let results = packet["event"]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 4);
+        let summary: Vec<_> = results
+            .iter()
+            .map(|r| {
+                (
+                    r["command_id"].as_str().unwrap(),
+                    r["status"].as_str().unwrap(),
+                    r["code"].as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("reply", "succeeded", None),
+                ("pen", "failed", Some("execution_failed")),
+                ("empty", "failed", Some("execution_failed")),
+                ("clear", "succeeded", None),
+            ]
+        );
+        let mut prev_ts = 0u64;
+        for r in results {
+            let ts = r["timestamp"]
+                .as_u64()
+                .expect("monotonic microsecond timestamp");
+            assert!(ts >= prev_ts);
+            prev_ts = ts;
+        }
+
+        let mut replies = Vec::new();
+        while let Ok(ev) = observer_rx.try_recv() {
+            if let SessionEvent::Reply(text) = ev {
+                replies.push(text);
+            }
+        }
+        assert_eq!(replies, vec!["Settings is open"]);
         Ok(())
     }
 }

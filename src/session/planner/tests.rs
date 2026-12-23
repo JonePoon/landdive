@@ -204,6 +204,10 @@ async fn parent_directs_and_hears_skydive_without_blocking_commands() -> Result<
         "Do not submit",
         "--planner-meta-prompt",
         "High priority first",
+        "--planner-reasoning-effort",
+        "high",
+        "--planner-service-tier",
+        "fast",
     ]);
     opts.set_session_context(Some("Temporary constraint".into()));
     let trace = Trace::default();
@@ -231,6 +235,8 @@ async fn parent_directs_and_hears_skydive_without_blocking_commands() -> Result<
         );
         assert!(!context.to_string().contains("High priority first"));
         assert_eq!(first["tools"].as_array().unwrap().len(), 3);
+        assert_eq!(first["reasoning"]["effort"], "high");
+        assert_eq!(first["service_tier"], "priority");
         let early = json!({"op":"ready","command_id":"before","command":{"type":"computer.click","x":310,"y":360}});
         incoming(&peer, json!({"type":"computer.commands","updates":[early]})).await?;
         assert_eq!(
@@ -768,5 +774,45 @@ async fn only_a_human_can_answer_a_confirmation_and_denial_retires_the_goal() ->
     })
     .await??;
     assert_eq!(backend.step, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn chrome_bar_planner_writes_trace_without_ui_only_websocket_packets() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let trace_path = dir.path().join("planner-trace.jsonl");
+    let opts = Options::parse_from(["freefall", "--bar", "--transport", "chrome", "--planner"]);
+    let trace = Trace::open(Some(&trace_path))?;
+    let backend = Backend::open(&opts).await?;
+    let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+    let (session, _, mut peer) = session::pair(&opts, &trace, &backend.capture);
+    let session = session.with_observer(obs_tx);
+
+    session.submit_text("/planner status").await?;
+    session
+        .update_planner_review(ReviewChange::IntervalSeconds(45))
+        .await?;
+
+    // No UI-only log/planner/planner_setting packets should be queued for headless Chromium.
+    assert!(peer.outgoing.try_recv().is_err());
+
+    let mut saw_log = false;
+    let mut saw_notice = false;
+    let mut saw_review = false;
+    while let Ok(ev) = obs_rx.try_recv() {
+        match ev {
+            SessionEvent::Log(line) if line.starts_with("[PLANNER]") => saw_log = true,
+            SessionEvent::Planner(_) => saw_notice = true,
+            SessionEvent::PlannerReview(ReviewChange::IntervalSeconds(45)) => saw_review = true,
+            _ => {}
+        }
+    }
+    assert!(saw_log && saw_notice && saw_review);
+
+    let trace_text = std::fs::read_to_string(&trace_path)?;
+    assert!(
+        trace_text.contains("[PLANNER]"),
+        "expected [PLANNER] entries in trace under --bar --transport chrome: {trace_text}"
+    );
     Ok(())
 }

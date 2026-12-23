@@ -2912,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "landdive"
-version = "0.9.1"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -2925,10 +2925,10 @@ dependencies = [
  "cpal",
  "earshot",
  "eframe",
- "egui-winit",
  "embed-resource",
  "enigo",
  "futures-util",
+ "half",
  "hound",
  "image",
  "jpeg-decoder",
@@ -2936,8 +2936,10 @@ dependencies = [
  "openh264",
  "opus",
  "pipewire",
+ "raw-window-handle",
  "reis",
  "reqwest",
+ "ring",
  "rustfft",
  "rustix 1.1.6",
  "serde",
@@ -2961,6 +2963,7 @@ dependencies = [
  "webrtc",
  "windows 0.62.2",
  "windows-sys 0.61.2",
+ "winit",
  "x11rb",
  "xcap",
  "xkbcommon",

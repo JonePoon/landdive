@@ -305,6 +305,8 @@ fn property_uia_format_for_prompt_utf8_safe_and_bounded() {
         window_title: "测试窗口 🚀 中文标题".repeat(20),
         process_name: "notepad.exe".into(),
         elements,
+        sensitive_rects: Vec::new(),
+        is_sensitive_app: false,
     };
     let formatted = format_for_prompt(&snap);
     assert!(
@@ -389,6 +391,8 @@ fn property_uia_element_action_resolves_exact_center_or_errors_cleanly() {
             center_y: 116,
             enabled: true,
         }],
+        sensitive_rects: Vec::new(),
+        is_sensitive_app: false,
     };
     let act = AgentAction::ClickElement {
         index: 3,

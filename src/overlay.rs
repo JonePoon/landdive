@@ -3,6 +3,32 @@
 //! - Windows: topmost `WS_EX_LAYERED | WS_EX_TRANSPARENT` Win32 window updated
 //!   via `UpdateLayeredWindow`.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static DEFAULT_INK_TTL_SECS: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(test)]
+pub(crate) static INK_TTL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 设置全局透明标注自动淡出秒数；`0` 表示常驻直到手动清空。
+pub fn set_default_ink_ttl_secs(secs: u32) {
+    DEFAULT_INK_TTL_SECS.store(secs, Ordering::Relaxed);
+    #[cfg(windows)]
+    windows_overlay::notify_ttl_changed();
+}
+
+/// 读取当前全局透明标注自动淡出秒数；`0` 表示常驻。
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn default_ink_ttl_secs() -> u32 {
+    DEFAULT_INK_TTL_SECS.load(Ordering::Relaxed)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn default_ink_ttl() -> Option<std::time::Duration> {
+    let secs = default_ink_ttl_secs();
+    (secs > 0).then(|| std::time::Duration::from_secs(u64::from(secs)))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutputTarget {
     Name(String),
@@ -572,7 +598,7 @@ mod linux {
                 &surface,
                 output,
                 Layer::Overlay,
-                "freefall-overlay".into(),
+                crate::brand::OVERLAY_WINDOW_TITLE.into(),
                 &q,
                 (),
             );
@@ -1393,7 +1419,8 @@ mod windows_overlay {
     use std::{
         mem::{size_of, zeroed},
         ptr, slice,
-        sync::mpsc as std_mpsc,
+        sync::{Mutex, mpsc as std_mpsc},
+        time::Instant,
     };
 
     use anyhow::{Result, anyhow};
@@ -1411,13 +1438,13 @@ mod windows_overlay {
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-            HTTRANSPARENT, HWND_TOPMOST, IsWindow, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
-            PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_HIDEWINDOW,
-            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-            UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow, UpdateLayeredWindowIndirect, WM_APP,
-            WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCHITTEST, WNDCLASSEXW,
-            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-            WS_POPUP,
+            HTTRANSPARENT, HWND_TOPMOST, IsWindow, KillTimer, MSG, PM_REMOVE, PeekMessageW,
+            PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
+            SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindow,
+            TranslateMessage, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow,
+            UpdateLayeredWindowIndirect, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCHITTEST, WM_TIMER,
+            WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_EX_TRANSPARENT, WS_POPUP,
         },
     };
 
@@ -1431,8 +1458,41 @@ mod windows_overlay {
         renderer::Request,
     };
 
-    const WM_FREEFALL_REQUEST: u32 = WM_APP + 1;
-    const WM_FREEFALL_DISPLAY_CHANGE: u32 = WM_APP + 2;
+    const WM_LANDDIVE_REQUEST: u32 = WM_APP + 1;
+    const WM_LANDDIVE_DISPLAY_CHANGE: u32 = WM_APP + 2;
+    const WM_LANDDIVE_TTL_CHANGED: u32 = WM_APP + 3;
+    const INK_TTL_TIMER_ID: usize = 1;
+
+    static ACTIVE_OVERLAY_HWNDS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    fn register_overlay_hwnd(hwnd: HWND) {
+        let addr = hwnd as usize;
+        let mut guard = ACTIVE_OVERLAY_HWNDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.contains(&addr) {
+            guard.push(addr);
+        }
+    }
+
+    fn unregister_overlay_hwnd(hwnd: HWND) {
+        let addr = hwnd as usize;
+        let mut guard = ACTIVE_OVERLAY_HWNDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|&h| h != addr);
+    }
+
+    pub(super) fn notify_ttl_changed() {
+        let guard = ACTIVE_OVERLAY_HWNDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for &addr in guard.iter() {
+            unsafe {
+                let _ = PostMessageW(addr as HWND, WM_LANDDIVE_TTL_CHANGED, 0, 0);
+            }
+        }
+    }
 
     fn wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -1448,7 +1508,7 @@ mod windows_overlay {
             WM_NCHITTEST => HTTRANSPARENT as LRESULT,
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 unsafe {
-                    let _ = PostMessageW(hwnd, WM_FREEFALL_DISPLAY_CHANGE, 0, 0);
+                    let _ = PostMessageW(hwnd, WM_LANDDIVE_DISPLAY_CHANGE, 0, 0);
                 }
                 0
             }
@@ -1579,10 +1639,12 @@ mod windows_overlay {
 
     impl Drop for WinOverlay {
         fn drop(&mut self) {
+            unregister_overlay_hwnd(self.hwnd);
             // Release GDI surface resources before destroying the window.
             self.dib = None;
             unsafe {
                 if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 {
+                    let _ = KillTimer(self.hwnd, INK_TTL_TIMER_ID);
                     DestroyWindow(self.hwnd);
                 }
             }
@@ -1593,8 +1655,8 @@ mod windows_overlay {
         pub fn open(screen: Screen, target: WinOverlayTarget) -> Result<Self> {
             let (x, y, width, height) = target.rect;
             validate_overlay_dimensions(width, height)?;
-            let class_name = wide_null("FreefallOverlayWindow");
-            let title = wide_null("freefall-overlay");
+            let class_name = wide_null(crate::brand::OVERLAY_WINDOW_CLASS);
+            let title = wide_null(crate::brand::OVERLAY_WINDOW_TITLE);
             let hwnd = unsafe {
                 let hinstance = GetModuleHandleW(ptr::null());
                 let wc = WNDCLASSEXW {
@@ -1648,21 +1710,40 @@ mod windows_overlay {
                 hwnd
             };
             let surface = LayeredSurface::new((width, height))?;
+            let mut ink = Ink::new(screen.width, screen.height);
+            ink.set_default_ttl(super::default_ink_ttl());
             let mut overlay = Self {
                 hwnd,
                 device_name: target.device_name,
                 offset: (x, y),
                 dimensions: (width, height),
                 view: target.view,
-                ink: Ink::new(screen.width, screen.height),
+                ink,
                 visible: true,
                 display_available: true,
                 dirty: true,
                 surface,
                 dib: None,
             };
+            register_overlay_hwnd(hwnd);
             overlay.redraw()?;
             Ok(overlay)
+        }
+
+        fn sync_ttl_timer(&mut self) {
+            self.ink.set_default_ttl(super::default_ink_ttl());
+            let now = Instant::now();
+            if let Some(expiry) = self.ink.next_expiry() {
+                let remaining = expiry.saturating_duration_since(now);
+                let ms = remaining.as_millis().clamp(1, u128::from(u32::MAX)) as u32;
+                unsafe {
+                    let _ = SetTimer(self.hwnd, INK_TTL_TIMER_ID, ms, None);
+                }
+            } else {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, INK_TTL_TIMER_ID);
+                }
+            }
         }
 
         fn handle_display_change(&mut self) {
@@ -1880,7 +1961,7 @@ mod windows_overlay {
                         break;
                     }
                     unsafe {
-                        let _ = PostMessageW(hwnd_addr as HWND, WM_FREEFALL_REQUEST, 0, 0);
+                        let _ = PostMessageW(hwnd_addr as HWND, WM_LANDDIVE_REQUEST, 0, 0);
                     }
                 }
                 unsafe {
@@ -1895,27 +1976,49 @@ mod windows_overlay {
                     if status <= 0 {
                         break;
                     }
-                    if msg.message == WM_FREEFALL_DISPLAY_CHANGE {
+                    if msg.message == WM_LANDDIVE_DISPLAY_CHANGE {
                         let mut extra: MSG = zeroed();
                         while PeekMessageW(
                             &mut extra,
                             self.hwnd,
-                            WM_FREEFALL_DISPLAY_CHANGE,
-                            WM_FREEFALL_DISPLAY_CHANGE,
+                            WM_LANDDIVE_DISPLAY_CHANGE,
+                            WM_LANDDIVE_DISPLAY_CHANGE,
                             PM_REMOVE,
                         ) != 0
                         {}
                         self.handle_display_change();
                         continue;
                     }
-                    if msg.message == WM_FREEFALL_REQUEST {
+                    if msg.message == WM_TIMER && msg.wParam == INK_TTL_TIMER_ID {
+                        self.ink.set_default_ttl(super::default_ink_ttl());
+                        if self.ink.prune_expired(Instant::now())
+                            && let Err(e) = self.redraw_ink()
+                        {
+                            eprintln!("[OVERLAY] Redraw after TTL expiry failed: {e:#}");
+                        }
+                        self.sync_ttl_timer();
+                        continue;
+                    }
+                    if msg.message == WM_LANDDIVE_TTL_CHANGED {
+                        self.ink.set_default_ttl(super::default_ink_ttl());
+                        if self.ink.prune_expired(Instant::now())
+                            && let Err(e) = self.redraw_ink()
+                        {
+                            eprintln!("[OVERLAY] Redraw after TTL update failed: {e:#}");
+                        }
+                        self.sync_ttl_timer();
+                        continue;
+                    }
+                    if msg.message == WM_LANDDIVE_REQUEST {
                         while let Ok(request) = rx.try_recv() {
                             match request {
                                 Request::Apply(cmd, reply) => {
+                                    self.ink.set_default_ttl(super::default_ink_ttl());
                                     let result = self.ink.apply(&cmd).and_then(|cleared| {
                                         self.redraw_ink()
                                             .map(|_| crate::renderer::Applied { cleared, step: 0 })
                                     });
+                                    self.sync_ttl_timer();
                                     let _ = reply.send(result);
                                 }
                                 Request::Status(text, tone, reply) => {
@@ -1927,6 +2030,7 @@ mod windows_overlay {
                                 }
                                 Request::Reset(reply) => {
                                     self.ink.reset();
+                                    self.sync_ttl_timer();
                                     self.dirty = true;
                                     let was_visible = self.visible;
                                     self.visible = true;
@@ -2042,5 +2146,56 @@ mod windows_overlay_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn default_ink_ttl_atomic_controls_ink_expiry_and_surface_clear() -> anyhow::Result<()> {
+        use std::time::{Duration, Instant};
+
+        use serde_json::json;
+
+        use crate::ink::Ink;
+        use crate::overlay::win_surface::{LayeredSurface, is_all_zero};
+
+        let _guard = INK_TTL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = default_ink_ttl_secs();
+        set_default_ink_ttl_secs(0);
+        assert_eq!(default_ink_ttl_secs(), 0);
+        assert_eq!(default_ink_ttl(), None);
+
+        set_default_ink_ttl_secs(5);
+        assert_eq!(default_ink_ttl_secs(), 5);
+        assert_eq!(default_ink_ttl(), Some(Duration::from_secs(5)));
+
+        let t0 = Instant::now();
+        let mut ink = Ink::new(128, 64);
+        ink.set_default_ttl(default_ink_ttl());
+        ink.apply_at(
+            &json!({
+                "type": "computer.ink",
+                "tool": "pen",
+                "color": "cyan",
+                "size": 4,
+                "points": ["16,16", "112,48"]
+            }),
+            t0,
+        )?;
+
+        let mut surface = LayeredSurface::new((128, 64))?;
+        let mut backing = vec![0u8; 128 * 64 * 4];
+        surface.render(&ink, &mut backing)?;
+        assert!(!is_all_zero(&backing));
+        assert_eq!(ink.next_expiry(), Some(t0 + Duration::from_secs(5)));
+
+        // 到期前保持标注。
+        assert!(!ink.prune_expired(t0 + Duration::from_secs(4)));
+        // 到期后自动清除并触发覆盖层重绘归零。
+        assert!(ink.prune_expired(t0 + Duration::from_secs(5)));
+        surface.render(&ink, &mut backing)?;
+        assert!(is_all_zero(&backing));
+        assert_eq!(ink.next_expiry(), None);
+
+        set_default_ink_ttl_secs(prev);
+        Ok(())
     }
 }

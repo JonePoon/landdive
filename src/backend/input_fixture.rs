@@ -55,9 +55,19 @@ case "$*" in
     '-c -t jpeg -q 75 -o DP-2 -s 0.5 -') exec "$CAT" screen.jpg ;;
     'mousemove -w -- '*) if test -f fail-scroll; then exit 1; fi ;;
     'click 0x80') if test -f fail-up; then exit 1; fi ;;
-    'monitors -j') echo '[{"focused":true,"name":"DP-1","width":3440,"height":1440}]' ;;
+    'monitors -j')
+        if test -f monitors; then exec "$CAT" monitors; fi
+        echo '[{"focused":true,"name":"DP-1","width":3440,"height":1440}]' ;;
     '-j binds') echo '[{"key":"T","modmask":72,"description":"Toggle scratchpad","arg":"private"}]' ;;
-    'dispatch hl.dsp.cursor.move({x=50,y=80})') exit 1 ;;
+    'dispatch hl.dsp.'*)
+        if test -f lua-dispatch-reply; then exec "$CAT" lua-dispatch-reply; fi
+        if test -f lua-dispatch; then echo ok; else echo "Invalid dispatcher"; fi ;;
+    'dispatch movecursor '*|'dispatch togglespecialworkspace'|'dispatch workspace '*)
+        if test -f lua-dispatch; then
+            printf 'error: unexpected symbol\n\n → Note: dispatch in lua is a shorthand for hl.dispatch(...), your syntax might need to be updated.\n'
+        else
+            echo ok
+        fi ;;
     'ipc call island status')
         if test -e empty; then echo '{"launcherInputFocused":true,"launcherResultCount":0}'
         else echo '{"launcherInputFocused":true,"launcherResultCount":1}'; fi ;;

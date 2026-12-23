@@ -1,5 +1,5 @@
 //! Native floating desktop control bar (`--bar`) driven by `eframe` / `egui`.
-//! Drives Freefall's native Rust WebRTC pipeline and desktop click-through overlay
+//! Drives Landdive's native Rust desktop vision-agent pipeline and click-through overlay
 //! directly, without requiring Chrome.
 use std::{
     collections::VecDeque,
@@ -37,38 +37,159 @@ use crate::{
         resolve_load_path,
     },
     demo,
+    history::{TaskOutcome, TaskRecord},
     ink::Tone,
+    license::{LICENSE_PREFIX, LicenseTier, evaluate_license},
     llm::{
         AgentMode, LlmConfig, LlmProviderKind, PROVIDER_PRESETS, SttConfig,
         config::{
-            GrounderConfig, STT_PRESETS, SttBackendKind, find_preset, find_stt_preset,
-            redact_secret,
+            GrounderConfig, LLM_REASONING_EFFORTS, LLM_SERVICE_TIERS, STT_PRESETS, SttBackendKind,
+            find_preset, find_stt_preset, redact_secret,
         },
     },
-    options::{BarTheme, Mode, Monitors, Options, PortalInputMode, WakeConfig},
+    options::{BarTheme, IosView, Mode, Monitors, Options, PortalInputMode, Transport, WakeConfig},
+    policy::EnterprisePolicy,
     protocol::{ProbeReport, ProbeSeverity, Screen, Trace},
     renderer::Renderer,
     session::{ConfirmRequest, ConnectionState, ControlCommand, PlannerStatus, SessionEvent},
     single_instance::{self, AcquireOutcome},
+    skills::VisualSkill,
+    task_memory::{self, MemoryStats},
     tray::{TrayCommand, TrayHandle, TrayState},
+    update::{
+        self, AUTO_CHECK_INITIAL_DELAY, AUTO_CHECK_INTERVAL, ApplyOutcome, CURRENT_VERSION,
+        InstallKind, RELEASES_PAGE_URL, ReleaseInfo, UpdateCheckOutcome, UpdateProgress,
+    },
     wake::{Chime, WakeEvent, WakeHandle, WakeKind, WakePhase, play_chime},
 };
 
+mod accounts;
+mod history_skills;
+mod hotkey;
 mod planner;
+#[cfg(any(windows, test))]
+mod windows_drag;
 #[cfg(target_os = "linux")]
 mod x11;
 
+pub use history_skills::SkillCreatorState;
+
 pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(800);
+pub const CONFIRM_FAILSAFE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const MAX_PROMPT_HISTORY: usize = 50;
+pub const HISTORY_DRAWER_LIMIT: usize = 50;
 pub const BAR_STATE_FILE_NAME: &str = "bar-state.json";
 const BAR_WIDTH_COLLAPSED: f32 = 480.0;
 const BAR_WIDTH_COMPACT: f32 = 340.0;
 const BAR_HEIGHT_INITIAL: f32 = 48.0;
 const PANEL_RADIUS: u8 = 14;
+const RESIZE_RETRY_DELAY: Duration = Duration::from_millis(200);
+const MAX_RESIZE_RETRIES: u8 = 5;
 const LOG_HEIGHT: f32 = 132.0;
+const HISTORY_HEIGHT: f32 = 240.0;
 const CONTEXT_HEIGHT: f32 = 112.0;
 const SETTINGS_HEIGHT: f32 = 300.0;
 const SETTINGS_DEBOUNCE: Duration = Duration::from_millis(250);
 const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
+pub const MAX_BAR_LOGS: usize = 1000;
+
+/// Format the command line written to Windows `HKCU\...\Run\Landdive`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn startup_registry_command(exe_path: &Path) -> String {
+    format!("\"{}\" --bar", exe_path.display())
+}
+
+/// Synchronize Windows per-user auto-start registry value (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Landdive`).
+#[cfg(windows)]
+fn sync_windows_startup_registry(enabled: bool) -> Result<()> {
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as usize as isize;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegCreateKeyExW(
+            h_key: isize,
+            lp_sub_key: *const u16,
+            reserved: u32,
+            lp_class: *const u16,
+            dw_options: u32,
+            sam_desired: u32,
+            lp_security_attributes: *const core::ffi::c_void,
+            phk_result: *mut isize,
+            lpdw_disposition: *mut u32,
+        ) -> u32;
+        fn RegSetValueExW(
+            h_key: isize,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> u32;
+        fn RegDeleteValueW(h_key: isize, lp_value_name: *const u16) -> u32;
+        fn RegCloseKey(h_key: isize) -> u32;
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let subkey = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let value_name = to_wide_null("Landdive");
+    let mut hkey: isize = 0;
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        anyhow::bail!("无法打开开机自启注册表项（错误码 {status}）");
+    }
+
+    let result = if enabled {
+        let exe = std::env::current_exe().context("无法获取当前可执行文件路径")?;
+        let cmd = to_wide_null(&startup_registry_command(&exe));
+        let bytes_len = (cmd.len() * std::mem::size_of::<u16>()) as u32;
+        let set_status = unsafe {
+            RegSetValueExW(
+                hkey,
+                value_name.as_ptr(),
+                0,
+                REG_SZ,
+                cmd.as_ptr().cast::<u8>(),
+                bytes_len,
+            )
+        };
+        if set_status != ERROR_SUCCESS {
+            Err(anyhow::anyhow!("写入开机自启注册表失败（错误码 {set_status}）"))
+        } else {
+            Ok(())
+        }
+    } else {
+        let del_status = unsafe { RegDeleteValueW(hkey, value_name.as_ptr()) };
+        if del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("移除开机自启注册表失败（错误码 {del_status}）"))
+        }
+    };
+
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    result
+}
 
 fn system_audio_supported(mode: Mode) -> bool {
     (cfg!(target_os = "linux") && mode == Mode::Linux) || (cfg!(windows) && mode == Mode::Windows)
@@ -146,7 +267,7 @@ pub struct BarPosition {
     pub y: f32,
 }
 
-/// Ephemeral bar UI state stored under `$XDG_STATE_HOME/freefall/` (or `%LOCALAPPDATA%\freefall\`)
+/// Ephemeral bar UI state stored under `$XDG_STATE_HOME/landdive/` (or `%LOCALAPPDATA%\landdive\`)
 /// so window movement never churns `config.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -266,6 +387,10 @@ pub fn clamp_bar_position(
         saved.x.clamp(mon.x, max_x),
         saved.y.clamp(mon.y, max_y),
     ))
+}
+
+fn default_keep_on_top() -> bool {
+    !is_x11_window_session()
 }
 
 fn initial_window_level(x11: bool) -> egui::WindowLevel {
@@ -606,6 +731,7 @@ impl DiagnosticsState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum BarAction {
+    BarInput,
     Connect {
         prompt: Option<String>,
         mic: bool,
@@ -646,11 +772,19 @@ pub enum BarAction {
     StartSignIn(SignInMethod),
     CancelSignIn,
     SignOut,
+    EditAccount(auth::AccountEdit),
     RefreshAuth,
     TestLlmConnection(Box<LlmConfig>),
     StartVoiceDictation,
     StopVoiceDictation,
     PreviewSpeak(String),
+    CheckForUpdates {
+        manual: bool,
+    },
+    InstallUpdate {
+        release: Box<ReleaseInfo>,
+        install_kind: InstallKind,
+    },
     Shutdown,
 }
 
@@ -716,6 +850,98 @@ impl SignInUiState {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UpdateUiState {
+    #[default]
+    Idle,
+    Checking {
+        manual: bool,
+    },
+    UpToDate {
+        version: String,
+    },
+    Available {
+        release: ReleaseInfo,
+        install_kind: InstallKind,
+        dismissed: bool,
+    },
+    Downloading {
+        release: ReleaseInfo,
+        install_kind: InstallKind,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Verifying {
+        release: ReleaseInfo,
+        install_kind: InstallKind,
+    },
+    Installing {
+        tag: String,
+    },
+    Error {
+        message: String,
+        release: Option<ReleaseInfo>,
+        install_kind: Option<InstallKind>,
+    },
+}
+
+impl UpdateUiState {
+    pub fn has_available_update(&self) -> bool {
+        matches!(
+            self,
+            Self::Available { .. }
+                | Self::Downloading { .. }
+                | Self::Verifying { .. }
+                | Self::Installing { .. }
+        )
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Checking { .. }
+                | Self::Downloading { .. }
+                | Self::Verifying { .. }
+                | Self::Installing { .. }
+        )
+    }
+
+    pub fn show_banner(&self) -> bool {
+        matches!(
+            self,
+            Self::Available {
+                dismissed: false,
+                ..
+            } | Self::Downloading { .. }
+                | Self::Verifying { .. }
+                | Self::Installing { .. }
+                | Self::Error {
+                    release: Some(_),
+                    ..
+                }
+        )
+    }
+
+    pub fn dismiss(&mut self) {
+        match self {
+            Self::Available { dismissed, .. } => *dismissed = true,
+            Self::Error {
+                release: Some(release),
+                install_kind: Some(install_kind),
+                ..
+            } => {
+                *self = Self::Available {
+                    release: release.clone(),
+                    install_kind: install_kind.clone(),
+                    dismissed: true,
+                };
+            }
+            Self::Error { .. } => *self = Self::Idle,
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SaveStatus {
     Clean,
@@ -733,15 +959,28 @@ pub struct SettingsEditor {
     base_config: ConfigFile,
     pub tab: SettingsTab,
     pub bar_theme: BarTheme,
+    pub keep_on_top: bool,
+    pub launch_at_startup: bool,
+    pub license_key: String,
+    pub show_license_key: bool,
+    pub startup_sync_error: Option<String>,
     pub close_to_tray: bool,
+    pub auto_update: bool,
+    pub task_memory: bool,
+    pub task_memory_feedback: Option<(String, bool)>,
+    task_memory_stats_cache: Option<(Instant, MemoryStats)>,
     pub reasoning_effort: String,
     pub fps: f64,
     pub timeout_text: String,
     pub auto_connect: bool,
     pub overlay: bool,
+    pub ink_ttl_secs: u32,
+    pub global_hotkey: bool,
     pub typewriter: Option<bool>,
     pub hyprland_bindings: bool,
     pub portal_input: PortalInputMode,
+    pub ios_wda_url: String,
+    pub ios_view: IosView,
     pub monitors: Monitors,
     pub context: String,
     pub mic: bool,
@@ -796,7 +1035,18 @@ impl SettingsEditor {
             loaded_from: source,
             base_config: cfg.clone(),
             bar_theme: cfg.bar_theme.unwrap_or_default(),
+            keep_on_top: cfg.keep_on_top.unwrap_or_else(default_keep_on_top),
+            launch_at_startup: cfg.launch_at_startup.unwrap_or(false),
+            license_key: cfg.license_key.clone().unwrap_or_default(),
+            show_license_key: false,
+            startup_sync_error: None,
             close_to_tray: cfg.close_to_tray.unwrap_or(false),
+            auto_update: cfg
+                .auto_update
+                .unwrap_or(crate::config::DEFAULT_AUTO_UPDATE),
+            task_memory: cfg.task_memory.unwrap_or(false),
+            task_memory_feedback: None,
+            task_memory_stats_cache: None,
             reasoning_effort: cfg
                 .reasoning_effort
                 .clone()
@@ -805,9 +1055,13 @@ impl SettingsEditor {
             timeout_text: cfg.timeout.map(format_compact_number).unwrap_or_default(),
             auto_connect: cfg.auto_connect.unwrap_or(false),
             overlay: cfg.overlay.unwrap_or(true),
+            ink_ttl_secs: cfg.ink_ttl_secs.unwrap_or(0),
+            global_hotkey: cfg.global_hotkey.unwrap_or(true),
             typewriter: cfg.typewriter,
             hyprland_bindings: cfg.hyprland_bindings.unwrap_or(true),
             portal_input: cfg.portal_input.unwrap_or_default(),
+            ios_wda_url: cfg.ios_wda_url.clone().unwrap_or_default(),
+            ios_view: cfg.ios_view.unwrap_or_default(),
             monitors: cfg.monitors.clone().unwrap_or_default(),
             context: cfg.context.clone().unwrap_or_default(),
             mic: cfg.mic.unwrap_or(crate::config::DEFAULT_MIC),
@@ -908,13 +1162,41 @@ impl SettingsEditor {
         } else {
             self.speaker_device.clone()
         };
+        let license_key = if base.license_key.as_deref() == Some(self.license_key.as_str()) {
+            base.license_key.clone()
+        } else {
+            let trimmed = self.license_key.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let ios_wda_url = if base.ios_wda_url.as_deref() == Some(self.ios_wda_url.as_str()) {
+            base.ios_wda_url.clone()
+        } else {
+            let trimmed = self.ios_wda_url.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
         let cfg = ConfigFile {
+            schema_version: base.schema_version,
+            license_key,
+            launch_at_startup: merge_setting(base.launch_at_startup, self.launch_at_startup, false),
+            keep_on_top: merge_setting(
+                base.keep_on_top,
+                self.keep_on_top,
+                default_keep_on_top(),
+            ),
             bar_theme: merge_setting(base.bar_theme, self.bar_theme, BarTheme::default()),
             close_to_tray: merge_setting(base.close_to_tray, self.close_to_tray, false),
+            auto_update: merge_setting(
+                base.auto_update,
+                self.auto_update,
+                crate::config::DEFAULT_AUTO_UPDATE,
+            ),
+            task_memory: merge_setting(base.task_memory, self.task_memory, false),
             mic: merge_setting(base.mic, self.mic, crate::config::DEFAULT_MIC),
             mic_device,
             system_audio: merge_setting(base.system_audio, self.system_audio, false),
             overlay: merge_setting(base.overlay, self.overlay, true),
+            ink_ttl_secs: merge_setting(base.ink_ttl_secs, self.ink_ttl_secs, 0),
+            global_hotkey: merge_setting(base.global_hotkey, self.global_hotkey, true),
             typewriter: self.typewriter,
             monitors: merge_setting(
                 base.monitors.clone(),
@@ -947,6 +1229,9 @@ impl SettingsEditor {
             ),
             llm: merge_setting(base.llm.clone(), self.llm.clone(), LlmConfig::default()),
             stt: merge_setting(base.stt.clone(), self.stt.clone(), SttConfig::default()),
+            ios_wda_url,
+            ios_mjpeg_url: base.ios_mjpeg_url.clone(),
+            ios_view: merge_setting(base.ios_view, self.ios_view, IosView::default()),
             actions: self.actions.clone(),
         };
         cfg.validate()?;
@@ -956,6 +1241,18 @@ impl SettingsEditor {
     pub fn mark_dirty(&mut self, now: Instant) {
         self.dirty_since = Some(now);
         self.status = SaveStatus::Pending;
+    }
+
+    fn cached_task_memory_stats(&mut self, now: Instant) -> MemoryStats {
+        const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+        if let Some((at, stats)) = &self.task_memory_stats_cache
+            && now.saturating_duration_since(*at) < REFRESH_INTERVAL
+        {
+            return stats.clone();
+        }
+        let stats = task_memory::memory_stats();
+        self.task_memory_stats_cache = Some((now, stats.clone()));
+        stats
     }
 
     pub fn should_flush(&self, now: Instant) -> bool {
@@ -1274,6 +1571,7 @@ enum BarEvent {
     DiagnosticsReport(Box<ProbeReport>),
     AudioDevices(AudioDeviceList),
     AuthStatus(AuthStatus),
+    AccountsChanged(Result<auth::Accounts, String>),
     SignInProgress(SignInProgress),
     SignInSucceeded(AccountSummary),
     SignInFailed(String),
@@ -1283,10 +1581,26 @@ enum BarEvent {
     VoiceDictationText(String),
     VoiceDictationError(String),
     PreviewSpeakResult(std::result::Result<(), String>),
-    /// Another `freefall --bar` launch asked this instance to show and focus its window.
+    /// Another `landdive --bar` launch asked this instance to show and focus its window.
     Activate,
     /// Action triggered from the desktop system tray icon or menu.
     Tray(TrayCommand),
+    UpdateCheckResult {
+        manual: bool,
+        result: Result<UpdateCheckOutcome, String>,
+    },
+    UpdateProgress(UpdateProgress),
+    UpdateReadyToExit {
+        tag: String,
+    },
+    UpdateInteractiveLaunched {
+        tag: String,
+    },
+    UpdateFailed {
+        message: String,
+        release: Option<Box<ReleaseInfo>>,
+        install_kind: Option<InstallKind>,
+    },
     #[cfg(target_os = "linux")]
     LayerShellSupport(bool),
 }
@@ -1295,6 +1609,8 @@ enum BarEvent {
 pub enum BarPane {
     Context,
     Planner,
+    Skills,
+    History,
     Log,
     Settings,
 }
@@ -1307,11 +1623,15 @@ pub struct BarState {
     layer_shell_available: bool,
     pub connection: ConnectionState,
     pub auth_status: AuthStatus,
+    account_editor: accounts::Editor,
     pub sign_in: SignInUiState,
     pub voice_dictation: VoiceDictationState,
     pub bar_visible: bool,
     pub close_to_tray: bool,
     pub prompt_draft: String,
+    pub prompt_history: Vec<String>,
+    prompt_history_cursor: Option<usize>,
+    prompt_history_saved_draft: String,
     live_planner: Option<bool>,
     planner_status: Option<PlannerStatus>,
     pub mic: bool,
@@ -1330,12 +1650,21 @@ pub struct BarState {
     pub status_line: String,
     pub status_tone: Tone,
     pub pane: Option<BarPane>,
+    pub enterprise_policy: EnterprisePolicy,
+    pub skills_records: Vec<VisualSkill>,
+    pub skills_loaded: bool,
+    pub skill_filter: String,
+    pub skill_creator: SkillCreatorState,
+    pub history_records: Vec<TaskRecord>,
+    pub history_loaded: bool,
     pub session_context: String,
     pub clear_context_on_disconnect: bool,
     pub applied_session_context: Option<String>,
     pub pending_confirm: Option<ConfirmRequest>,
+    pub confirm_received_at: Option<Instant>,
     pub settings: SettingsEditor,
     pub diagnostics: DiagnosticsState,
+    pub update: UpdateUiState,
     pub audio_devices: AudioDeviceList,
     pub audio_devices_loading: bool,
     pub expanded: bool,
@@ -1360,7 +1689,12 @@ impl BarState {
         let prompt_draft = opts.prompt().to_owned();
         let close_to_tray = opts.close_to_tray();
         let layer_shell_available = typewriter_supported_for(opts.mode, compositor);
-        let settings = SettingsEditor::from_options(&opts);
+        let enterprise_policy = crate::policy::load_active_policy();
+        let mut settings = SettingsEditor::from_options(&opts);
+        enterprise_policy.apply_to_llm_config(&mut settings.llm);
+        #[cfg(not(test))]
+        crate::overlay::set_default_ink_ttl_secs(settings.ink_ttl_secs);
+        let expanded = !opts.demo && !opts.llm_config().is_ready();
         let status_line = if wake_word {
             "Starting wake-word listener…".into()
         } else {
@@ -1372,11 +1706,15 @@ impl BarState {
             base_opts: opts,
             connection: ConnectionState::Disconnected,
             auth_status: AuthStatus::Unknown,
+            account_editor: accounts::Editor::default(),
             sign_in: SignInUiState::Idle,
             voice_dictation: VoiceDictationState::Idle,
             bar_visible: true,
             close_to_tray,
             prompt_draft,
+            prompt_history: Vec::new(),
+            prompt_history_cursor: None,
+            prompt_history_saved_draft: String::new(),
             live_planner: None,
             planner_status: None,
             mic,
@@ -1395,15 +1733,24 @@ impl BarState {
             status_line,
             status_tone: Tone::Info,
             pane: None,
+            enterprise_policy,
+            skills_records: Vec::new(),
+            skills_loaded: false,
+            skill_filter: String::new(),
+            skill_creator: SkillCreatorState::default(),
+            history_records: Vec::new(),
+            history_loaded: false,
             session_context: String::new(),
             clear_context_on_disconnect: false,
             applied_session_context: None,
             pending_confirm: None,
+            confirm_received_at: None,
             settings,
             diagnostics: DiagnosticsState::default(),
+            update: UpdateUiState::Idle,
             audio_devices: AudioDeviceList::default(),
             audio_devices_loading: false,
-            expanded: false,
+            expanded,
             logs: VecDeque::new(),
             log_copy_feedback: None,
             double_escape: DoubleEscape::new(),
@@ -1416,10 +1763,13 @@ impl BarState {
             return None;
         }
         let preserve_overlay = self.base_opts.mode == Mode::Android;
+        let preserve_audio = self.base_opts.transport() == Transport::Chrome;
         let s = &mut self.settings;
         let previous = (s.mic, s.wake_enabled, s.overlay, s.monitors.clone());
-        s.mic = self.mic;
-        s.wake_enabled = self.wake_word;
+        if !preserve_audio {
+            s.mic = self.mic;
+            s.wake_enabled = self.wake_word;
+        }
         if !preserve_overlay {
             s.overlay = self.overlay;
         }
@@ -1446,8 +1796,15 @@ impl BarState {
         let mut prev_wake = self.base_opts.wake_config();
         let prev_mic_device = self.base_opts.mic_device();
 
+        let prev_ink_ttl = self.base_opts.loaded_config.ink_ttl_secs.unwrap_or(0);
         self.base_opts.apply_config(cfg);
         self.close_to_tray = self.base_opts.close_to_tray();
+        let new_ink_ttl = cfg.ink_ttl_secs.unwrap_or(0);
+        if cfg!(not(test)) || new_ink_ttl != prev_ink_ttl {
+            crate::overlay::set_default_ink_ttl_secs(new_ink_ttl);
+        }
+        self.enterprise_policy
+            .apply_to_llm_config(&mut self.settings.llm);
 
         let new_mic = self.base_opts.mic();
         let new_system_audio = self.base_opts.system_audio();
@@ -1519,6 +1876,7 @@ impl BarState {
     }
 
     pub fn toggle_wake_word(&mut self, enabled: bool) -> BarAction {
+        let enabled = enabled && self.base_opts.transport() == Transport::Rust;
         self.wake_word = enabled;
         self.wake_ready = false;
         if enabled {
@@ -1554,9 +1912,19 @@ impl BarState {
         }
     }
 
+    /// Whether the mic button draws live level bars instead of a static icon.
+    pub fn mic_wave_active(&self) -> bool {
+        self.mic_on() && self.mic_listening()
+    }
+
     /// Whether live overlay ink is currently visible (`true` when no live overlay is active).
     pub fn overlay_visible(&self) -> bool {
         self.live_overlay.unwrap_or(true)
+    }
+
+    /// Whether the Test overlay control can draw in the current mode and connection state.
+    pub fn can_test_overlay(&self) -> bool {
+        self.overlay && (self.base_opts.mode != Mode::Ios || self.live_overlay.is_some())
     }
 
     /// Toggle local overlay ink visibility without erasing drawings when a desktop overlay is live.
@@ -1568,6 +1936,9 @@ impl BarState {
     }
 
     pub fn toggle_mic(&mut self) -> Option<BarAction> {
+        if self.base_opts.transport() == Transport::Chrome {
+            return None;
+        }
         if self.is_active()
             && let Some(on) = self.live_mic
         {
@@ -1600,6 +1971,17 @@ impl BarState {
     }
 
     pub fn push_log(&mut self, kind: LogKind, text: impl Into<String>) {
+        if self.logs.len() >= MAX_BAR_LOGS {
+            let overflow = self.logs.len() - MAX_BAR_LOGS + 1;
+            for _ in 0..overflow {
+                self.logs.pop_front();
+            }
+            if let Some((LogCopyFeedback::Entry(idx), at)) = self.log_copy_feedback {
+                self.log_copy_feedback = idx
+                    .checked_sub(overflow)
+                    .map(|next| (LogCopyFeedback::Entry(next), at));
+            }
+        }
         self.logs.push_back(LogEntry {
             kind,
             text: text.into(),
@@ -1873,8 +2255,16 @@ impl BarState {
         }
     }
 
+    pub fn apply_enterprise_policy(&mut self, policy: EnterprisePolicy) {
+        self.enterprise_policy = policy;
+        self.enterprise_policy
+            .apply_to_llm_config(&mut self.settings.llm);
+    }
+
     pub fn active_llm_config(&self) -> LlmConfig {
-        self.base_opts.llm_config()
+        let mut llm = self.base_opts.llm_config();
+        self.enterprise_policy.apply_to_llm_config(&mut llm);
+        llm
     }
 
     pub fn active_stt_config(&self) -> SttConfig {
@@ -1924,12 +2314,140 @@ impl BarState {
     }
 
     pub fn cycle_agent_mode(&mut self) -> AgentMode {
+        if let Some(locked) = self.enterprise_policy.force_agent_mode {
+            self.settings.llm.agent_mode = locked;
+            return locked;
+        }
         let next = match self.settings.llm.agent_mode {
             AgentMode::Drive => AgentMode::Guide,
             AgentMode::Guide => AgentMode::DryRun,
             AgentMode::DryRun => AgentMode::Drive,
         };
         self.settings.llm.agent_mode = next;
+        next
+    }
+
+    pub fn set_agent_mode(&mut self, mode: AgentMode) -> Option<BarAction> {
+        if let Some(locked) = self.enterprise_policy.force_agent_mode {
+            self.settings.llm.agent_mode = locked;
+            if mode != locked {
+                let msg = format!("运行模式已由组织安全策略锁定为：{}", locked.label());
+                self.status_line = msg.clone();
+                self.status_tone = Tone::Warning;
+                self.push_log(LogKind::Warning, msg);
+                return None;
+            }
+        }
+        self.settings.llm.agent_mode = mode;
+        if let Some(cfg) = self.settings.save_now() {
+            return Some(self.apply_saved_config(&cfg));
+        }
+        let mut cfg = self.settings.base_config.clone();
+        cfg.llm.get_or_insert_with(Default::default).agent_mode = mode;
+        Some(self.apply_saved_config(&cfg))
+    }
+
+    pub fn record_prompt_history(&mut self, prompt: &str) {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.prompt_history.last().map(String::as_str) != Some(trimmed) {
+            if self.prompt_history.len() >= MAX_PROMPT_HISTORY {
+                let overflow = self.prompt_history.len() + 1 - MAX_PROMPT_HISTORY;
+                self.prompt_history.drain(..overflow);
+            }
+            self.prompt_history.push(trimmed.to_owned());
+        }
+        self.prompt_history_cursor = None;
+        self.prompt_history_saved_draft.clear();
+    }
+
+    pub fn reset_prompt_history_navigation(&mut self) {
+        self.prompt_history_cursor = None;
+        self.prompt_history_saved_draft.clear();
+    }
+
+    pub fn navigate_prompt_history(&mut self, older: bool) -> bool {
+        if self.prompt_history.is_empty() {
+            return false;
+        }
+        if older {
+            let next_idx = match self.prompt_history_cursor {
+                None => {
+                    self.prompt_history_saved_draft = self.prompt_draft.clone();
+                    self.prompt_history.len() - 1
+                }
+                Some(0) => return false,
+                Some(idx) => idx - 1,
+            };
+            self.prompt_history_cursor = Some(next_idx);
+            self.prompt_draft = self.prompt_history[next_idx].clone();
+            true
+        } else {
+            let Some(idx) = self.prompt_history_cursor else {
+                return false;
+            };
+            if idx + 1 < self.prompt_history.len() {
+                let next_idx = idx + 1;
+                self.prompt_history_cursor = Some(next_idx);
+                self.prompt_draft = self.prompt_history[next_idx].clone();
+            } else {
+                self.prompt_history_cursor = None;
+                self.prompt_draft = std::mem::take(&mut self.prompt_history_saved_draft);
+            }
+            true
+        }
+    }
+
+    pub fn open_history_pane(&mut self) {
+        self.pane = Some(BarPane::History);
+        self.refresh_history();
+    }
+
+    pub fn refresh_history(&mut self) {
+        self.history_records = crate::history::load_recent(HISTORY_DRAWER_LIMIT);
+        self.history_loaded = true;
+    }
+
+    pub fn clear_task_history(&mut self) {
+        match crate::history::clear_all() {
+            Ok(()) => {
+                self.history_records.clear();
+                self.history_loaded = true;
+                self.status_line = "已清空任务历史".into();
+                self.status_tone = Tone::Info;
+                self.push_log(LogKind::Status, "已清空任务历史");
+            }
+            Err(err) => {
+                let msg = format!("清空任务历史失败: {err:#}");
+                self.status_line = msg.clone();
+                self.status_tone = Tone::Error;
+                self.push_log(LogKind::Error, msg);
+            }
+        }
+    }
+
+    pub fn rerun_history_goal(&mut self, goal: &str) -> Option<BarAction> {
+        let trimmed = goal.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.prompt_draft = trimmed.to_owned();
+        self.reset_prompt_history_navigation();
+        if !self.is_active() && !self.ensure_llm_ready() {
+            return None;
+        }
+        self.submit_prompt()
+    }
+
+    pub fn toggle_game_mode(&mut self) -> bool {
+        let next = !self.settings.llm.realtime_game_mode;
+        self.settings.llm.realtime_game_mode = next;
+        if next {
+            // Game mode defaults to unlimited steps so matches never cut short.
+            self.settings.llm.max_steps = 0;
+        }
         next
     }
 
@@ -2014,6 +2532,7 @@ impl BarState {
             return self.connect_action();
         }
         let text = self.prompt_draft.trim().to_owned();
+        self.record_prompt_history(&text);
         self.prompt_draft.clear();
         self.push_log(LogKind::User, format!("You: {text}"));
         Some(BarAction::SendText(text))
@@ -2055,6 +2574,7 @@ impl BarState {
         let prompt = if draft.is_empty() {
             None
         } else {
+            self.record_prompt_history(&draft);
             self.prompt_draft.clear();
             self.push_log(LogKind::User, format!("You: {draft}"));
             Some(draft)
@@ -2082,6 +2602,7 @@ impl BarState {
         let was_active = self.is_active();
         self.double_escape.reset();
         self.pending_confirm = None;
+        self.confirm_received_at = None;
         self.connection = ConnectionState::Disconnected;
         self.live_mic = None;
         self.live_overlay = None;
@@ -2095,6 +2616,7 @@ impl BarState {
 
     pub fn respond_confirm(&mut self, approved: bool) -> Option<BarAction> {
         let req = self.pending_confirm.take()?;
+        self.confirm_received_at = None;
         let (tone, kind, status) = if approved {
             (
                 Tone::Info,
@@ -2114,6 +2636,42 @@ impl BarState {
         Some(BarAction::ConfirmResponse {
             command_id: req.command_id,
             approved,
+        })
+    }
+
+    /// Remaining seconds before the active confirmation banner fail-safes to deny (`0` once expired).
+    pub fn confirm_remaining_secs(&self, now: Instant) -> Option<u64> {
+        self.pending_confirm.as_ref()?;
+        let received = self.confirm_received_at?;
+        let elapsed = now.saturating_duration_since(received);
+        let remaining = CONFIRM_FAILSAFE_TIMEOUT.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            Some(0)
+        } else {
+            let secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+            Some(secs.min(CONFIRM_FAILSAFE_TIMEOUT.as_secs()))
+        }
+    }
+
+    /// Automatically deny a pending high-risk confirmation after 60 seconds without manual input.
+    pub fn poll_confirm_timeout(&mut self, now: Instant) -> Option<BarAction> {
+        let received = self.confirm_received_at?;
+        if self.pending_confirm.is_none() {
+            self.confirm_received_at = None;
+            return None;
+        }
+        if now.saturating_duration_since(received) < CONFIRM_FAILSAFE_TIMEOUT {
+            return None;
+        }
+        let req = self.pending_confirm.take()?;
+        self.confirm_received_at = None;
+        let msg = "高危操作确认超时（60s），已自动安全拒绝";
+        self.status_line = msg.to_owned();
+        self.status_tone = Tone::Warning;
+        self.push_log(LogKind::Warning, msg);
+        Some(BarAction::ConfirmResponse {
+            command_id: req.command_id,
+            approved: false,
         })
     }
 
@@ -2195,6 +2753,7 @@ impl BarState {
                         self.live_overlay = None;
                         self.mic_level = 0.0;
                         self.pending_confirm = None;
+                        self.confirm_received_at = None;
                         self.on_session_disconnected(was_active);
                         if self.status_line.starts_with("Connecting")
                             || self.status_line.starts_with("Connected")
@@ -2227,6 +2786,10 @@ impl BarState {
             }
             SessionEvent::ConfirmPrompt(prompt) => match prompt {
                 Some(req) => {
+                    let should_reset_timer = self
+                        .pending_confirm
+                        .as_ref()
+                        .is_none_or(|prev| prev.command_id != req.command_id);
                     let log_msg = match &req.detail {
                         Some(detail) => format!("Confirmation requested: {} — {detail}", req.title),
                         None => format!("Confirmation requested: {}", req.title),
@@ -2234,10 +2797,14 @@ impl BarState {
                     self.status_line = format!("Confirm: {}", req.title);
                     self.status_tone = Tone::Warning;
                     self.pending_confirm = Some(req);
+                    if should_reset_timer {
+                        self.confirm_received_at = Some(Instant::now());
+                    }
                     self.push_log(LogKind::Warning, log_msg);
                 }
                 None => {
                     self.pending_confirm = None;
+                    self.confirm_received_at = None;
                     if self.status_line.starts_with("Confirm: ")
                         && self.connection == ConnectionState::Connected
                     {
@@ -2269,7 +2836,12 @@ impl BarState {
                 }
             }
             SessionEvent::Log(line) => {
-                let kind = if line.contains("error") || line.contains("failed") {
+                let is_error = line.contains("error")
+                    || line.contains("failed")
+                    || line.starts_with("[FATAL]")
+                    || line.starts_with("[JS ERR]")
+                    || line.starts_with("[JS REJECT]");
+                let kind = if is_error {
                     self.status_line = line.clone();
                     self.status_tone = Tone::Error;
                     LogKind::Error
@@ -2318,7 +2890,50 @@ impl BarState {
             connection: self.connection,
             wake_word: self.wake_word,
             wake_ready: self.wake_ready,
+            wake_available: self.base_opts.transport() == Transport::Rust,
+            update_available: self.update.has_available_update(),
+            agent_mode: self.active_llm_config().agent_mode,
         }
+    }
+
+    pub fn request_update_check(&mut self, manual: bool) -> Option<BarAction> {
+        if self.update.is_busy() {
+            return None;
+        }
+        self.update = UpdateUiState::Checking { manual };
+        Some(BarAction::CheckForUpdates { manual })
+    }
+
+    pub fn start_update_install(&mut self) -> Option<BarAction> {
+        if self.is_active() || self.update.is_busy() {
+            return None;
+        }
+        let (release, install_kind) = match &self.update {
+            UpdateUiState::Available {
+                release,
+                install_kind,
+                ..
+            } => (release.clone(), install_kind.clone()),
+            UpdateUiState::Error {
+                release: Some(release),
+                install_kind: Some(install_kind),
+                ..
+            } => (release.clone(), install_kind.clone()),
+            _ => return None,
+        };
+        if !install_kind.can_self_update() || !release.has_verifiable_asset() {
+            return None;
+        }
+        self.update = UpdateUiState::Downloading {
+            release: release.clone(),
+            install_kind: install_kind.clone(),
+            downloaded: 0,
+            total: release.asset.as_ref().and_then(|a| a.size),
+        };
+        Some(BarAction::InstallUpdate {
+            release: Box::new(release),
+            install_kind,
+        })
     }
 
     pub fn handle_activate(&mut self) -> TrayCommandEffect {
@@ -2356,11 +2971,57 @@ impl BarState {
                 action: self.session_action(),
                 ..TrayCommandEffect::none()
             },
+            TrayCommand::ClearOverlay => TrayCommandEffect {
+                action: Some(BarAction::ClearOverlay),
+                ..TrayCommandEffect::none()
+            },
+            TrayCommand::SetAgentMode(mode) => {
+                let action = self.set_agent_mode(mode);
+                if action.is_some() {
+                    let msg = format!("运行模式已切换：{}", mode.label());
+                    if !self.is_active() {
+                        self.status_line = msg.clone();
+                        self.status_tone = Tone::Info;
+                    }
+                    self.push_log(LogKind::Status, msg);
+                }
+                TrayCommandEffect {
+                    action,
+                    ..TrayCommandEffect::none()
+                }
+            }
             TrayCommand::ToggleWakeWord => {
+                if self.base_opts.transport() == Transport::Chrome {
+                    return TrayCommandEffect::none();
+                }
                 let next = !self.wake_word;
                 TrayCommandEffect {
                     action: Some(self.toggle_wake_word(next)),
                     ..TrayCommandEffect::none()
+                }
+            }
+            TrayCommand::CheckForUpdates => {
+                self.bar_visible = true;
+                self.expanded = true;
+                let action = match &mut self.update {
+                    UpdateUiState::Available { dismissed, .. } => {
+                        *dismissed = false;
+                        None
+                    }
+                    UpdateUiState::Downloading { .. }
+                    | UpdateUiState::Verifying { .. }
+                    | UpdateUiState::Installing { .. } => None,
+                    _ => {
+                        self.settings.tab = SettingsTab::General;
+                        self.pane = Some(BarPane::Settings);
+                        self.request_update_check(true)
+                    }
+                };
+                TrayCommandEffect {
+                    visibility: Some(true),
+                    focus: true,
+                    action,
+                    quit: false,
                 }
             }
             TrayCommand::Quit => TrayCommandEffect {
@@ -2373,7 +3034,20 @@ impl BarState {
 
     fn apply_bar_event(&mut self, event: BarEvent) -> Option<TrayCommandEffect> {
         match event {
-            BarEvent::Session(ev) => self.apply_event(ev),
+            BarEvent::Session(ev) => {
+                let was_hidden = !self.bar_visible;
+                let is_new_confirm = matches!(&ev, SessionEvent::ConfirmPrompt(Some(_)));
+                self.apply_event(ev);
+                if is_new_confirm && was_hidden {
+                    self.bar_visible = true;
+                    return Some(TrayCommandEffect {
+                        visibility: Some(true),
+                        focus: true,
+                        action: None,
+                        quit: false,
+                    });
+                }
+            }
             BarEvent::WakeStatus { listening, text } => {
                 self.wake_ready = listening;
                 if !listening && !self.is_active() {
@@ -2430,6 +3104,7 @@ impl BarState {
                 self.status_tone = Tone::Error;
                 self.push_log(LogKind::Error, msg);
             }
+            BarEvent::AccountsChanged(result) => self.accounts_changed(result),
             BarEvent::AuthStatus(status) => {
                 let signed_out = status.is_signed_out();
                 let expired = status.summary().is_some_and(|s| s.expired);
@@ -2590,6 +3265,130 @@ impl BarState {
             },
             BarEvent::Activate => return Some(self.handle_activate()),
             BarEvent::Tray(cmd) => return Some(self.handle_tray_command(cmd)),
+            BarEvent::UpdateCheckResult { manual, result } => match result {
+                Ok(UpdateCheckOutcome::UpToDate { current, .. }) => {
+                    self.update = UpdateUiState::UpToDate {
+                        version: current.to_string(),
+                    };
+                    if manual && !self.is_active() {
+                        self.status_line = format!("Landdive v{current} 已是最新版本");
+                        self.status_tone = Tone::Info;
+                    }
+                }
+                Ok(UpdateCheckOutcome::Available {
+                    release,
+                    install_kind,
+                    ..
+                }) => {
+                    let prev_dismissed = matches!(
+                        &self.update,
+                        UpdateUiState::Available {
+                            release: prev,
+                            dismissed: true,
+                            ..
+                        } if prev.tag == release.tag
+                    );
+                    let dismissed = !manual && prev_dismissed;
+                    let msg = format!("发现新版本：Landdive {}", release.tag);
+                    self.push_log(LogKind::Status, msg);
+                    self.update = UpdateUiState::Available {
+                        release,
+                        install_kind,
+                        dismissed,
+                    };
+                }
+                Err(err) => {
+                    if manual {
+                        let msg = format!("检查更新失败：{err}");
+                        self.push_log(LogKind::Error, msg.clone());
+                        if !self.is_active() {
+                            self.status_line = msg;
+                            self.status_tone = Tone::Warning;
+                        }
+                        self.update = UpdateUiState::Error {
+                            message: err,
+                            release: None,
+                            install_kind: None,
+                        };
+                    } else if matches!(self.update, UpdateUiState::Checking { .. }) {
+                        self.update = UpdateUiState::Idle;
+                    }
+                }
+            },
+            BarEvent::UpdateProgress(progress) => match progress {
+                UpdateProgress::FetchingChecksums => {}
+                UpdateProgress::Downloading { downloaded, total } => {
+                    if let UpdateUiState::Downloading {
+                        downloaded: cur,
+                        total: cur_total,
+                        ..
+                    } = &mut self.update
+                    {
+                        *cur = downloaded;
+                        *cur_total = total;
+                    }
+                }
+                UpdateProgress::Verifying => {
+                    if let UpdateUiState::Downloading {
+                        release,
+                        install_kind,
+                        ..
+                    } = &self.update
+                    {
+                        self.update = UpdateUiState::Verifying {
+                            release: release.clone(),
+                            install_kind: install_kind.clone(),
+                        };
+                    }
+                }
+                UpdateProgress::Launching => {
+                    let tag = match &self.update {
+                        UpdateUiState::Downloading { release, .. }
+                        | UpdateUiState::Verifying { release, .. }
+                        | UpdateUiState::Available { release, .. } => release.tag.clone(),
+                        _ => String::new(),
+                    };
+                    self.update = UpdateUiState::Installing { tag };
+                }
+            },
+            BarEvent::UpdateReadyToExit { tag } => {
+                self.push_log(
+                    LogKind::Status,
+                    format!("正在启动 Landdive {tag} 更新程序并重启…"),
+                );
+                self.update = UpdateUiState::Installing { tag };
+                return Some(TrayCommandEffect {
+                    action: Some(BarAction::Shutdown),
+                    quit: true,
+                    ..TrayCommandEffect::none()
+                });
+            }
+            BarEvent::UpdateInteractiveLaunched { tag } => {
+                let msg = format!("已启动 Landdive {tag} Windows 安装程序");
+                self.push_log(LogKind::Status, msg.clone());
+                if !self.is_active() {
+                    self.status_line = msg;
+                    self.status_tone = Tone::Info;
+                }
+                self.update = UpdateUiState::Idle;
+            }
+            BarEvent::UpdateFailed {
+                message,
+                release,
+                install_kind,
+            } => {
+                let msg = format!("更新失败：{message}");
+                self.push_log(LogKind::Error, msg.clone());
+                if !self.is_active() {
+                    self.status_line = msg;
+                    self.status_tone = Tone::Error;
+                }
+                self.update = UpdateUiState::Error {
+                    message,
+                    release: release.map(|r| *r),
+                    install_kind,
+                };
+            }
             #[cfg(target_os = "linux")]
             BarEvent::LayerShellSupport(available) => {
                 self.layer_shell_available = available;
@@ -2634,7 +3433,7 @@ fn emit(
     event: BarEvent,
 ) {
     let _ = tx.send(event);
-    if let Some(ctx) = repaint.lock().unwrap().as_ref() {
+    if let Some(ctx) = repaint.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         ctx.request_repaint();
     }
 }
@@ -2756,6 +3555,14 @@ fn start_session(
     });
 
     let task = tokio::spawn(async move {
+        crate::output::append_runtime_log(
+            "SESSION",
+            &format!(
+                "starting session (mode={:?}, custom_llm={})",
+                session_opts.mode,
+                session_opts.uses_custom_llm()
+            ),
+        );
         emit_session(
             &events_clone,
             &repaint_clone,
@@ -2784,23 +3591,42 @@ fn start_session(
             }
         };
         let has_desktop_overlay = backend.renderer.is_some()
-            && !matches!(session_opts.mode, Mode::Sandbox | Mode::Android);
+            && !matches!(session_opts.mode, Mode::Sandbox | Mode::Android)
+            && !session_opts.ios_text_only();
         emit(
             &events_clone,
             &repaint_clone,
             BarEvent::LiveOverlay(has_desktop_overlay.then_some(true)),
         );
-        if let Err(e) = crate::native::run_controlled(
-            &session_opts,
-            backend,
-            trace_clone,
-            ctrl_rx,
-            inner_tx,
-            cancel_child,
-        )
-        .await
-        {
+        let result = match session_opts.transport() {
+            Transport::Rust => {
+                crate::native::run_controlled(
+                    &session_opts,
+                    backend,
+                    trace_clone,
+                    ctrl_rx,
+                    inner_tx,
+                    cancel_child,
+                )
+                .await
+            }
+            Transport::Chrome => {
+                crate::browser::run_controlled(
+                    &session_opts,
+                    backend,
+                    trace_clone,
+                    ctrl_rx,
+                    inner_tx,
+                    cancel_child,
+                )
+                .await
+            }
+        };
+        if let Err(e) = result {
+            crate::output::append_runtime_log("SESSION", &format!("ended with error: {e:#}"));
             eprintln!("[BAR] Session ended with error: {e:#}");
+        } else {
+            crate::output::append_runtime_log("SESSION", "ended cleanly");
         }
     });
 
@@ -2825,14 +3651,41 @@ async fn stop_sign_in(active: &mut Option<ActiveSignIn>) {
     }
 }
 
+async fn cancel_auth_probe(probe: &mut Option<tokio::task::JoinHandle<()>>) {
+    if let Some(task) = probe.take() {
+        task.abort();
+        // Drain the previous probe before emitting a change of account.
+        let _ = task.await;
+    }
+}
+
+fn reload_accounts_with(
+    requested: &mut Option<String>,
+    load: impl Fn(Option<&str>) -> Result<auth::Accounts>,
+) -> (Option<auth::Accounts>, Option<String>) {
+    match load(requested.as_deref()) {
+        Ok(accounts) => (Some(accounts), None),
+        Err(err) if requested.is_some() => match load(None) {
+            Ok(fallback) => {
+                *requested = None;
+                (Some(fallback), Some(format!("{err:#}")))
+            }
+            Err(_) => (None, Some(format!("{err:#}"))),
+        },
+        Err(err) => (None, Some(format!("{err:#}"))),
+    }
+}
+
 fn spawn_auth_probe(
+    accounts: &auth::Accounts,
     events: &mpsc::UnboundedSender<BarEvent>,
     repaint: &Arc<Mutex<Option<egui::Context>>>,
 ) -> tokio::task::JoinHandle<()> {
+    let accounts = accounts.clone();
     let events = events.clone();
     let repaint = repaint.clone();
     tokio::spawn(async move {
-        let status = auth::inspect_status().await;
+        let status = auth::inspect_status_for(&accounts).await;
         emit(&events, &repaint, BarEvent::AuthStatus(status));
     })
 }
@@ -2844,19 +3697,24 @@ fn spawn_driver(
     mut actions: mpsc::UnboundedReceiver<BarAction>,
     events: mpsc::UnboundedSender<BarEvent>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
+    relaunch_after_exit: Arc<Mutex<Option<PathBuf>>>,
 ) -> tokio::task::JoinHandle<()> {
     runtime.spawn(async move {
         let mut active: Option<ActiveSession> = None;
         let mut active_sign_in: Option<ActiveSignIn> = None;
         let mut voice_recorder: Option<crate::llm::stt::VoiceRecorder> = None;
         let mut auth_probe: Option<tokio::task::JoinHandle<()>> =
-            Some(spawn_auth_probe(&events, &repaint));
+            Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
         let mut preview: Option<PreviewOverlay> = None;
         let mut wake_cfg = base_opts.wake_config();
         let mut wake: Option<WakeHandle> = None;
         let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<WakeEvent>();
         let (state_tx, mut state_rx) = mpsc::unbounded_channel::<ConnectionState>();
         let mut prefs = DriverPrefs::from_options(&base_opts);
+        let mut auto_update_enabled = !cfg!(test) && base_opts.auto_update();
+        let update_timer = tokio::time::sleep(AUTO_CHECK_INITIAL_DELAY);
+        tokio::pin!(update_timer);
+        let mut update_task: Option<tokio::task::JoinHandle<()>> = None;
 
         if base_opts.wake_word_enabled() {
             wake = Some(WakeHandle::start(
@@ -2896,6 +3754,31 @@ fn spawn_driver(
             }
 
             tokio::select! {
+                () = &mut update_timer, if auto_update_enabled => {
+                    update_timer
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + AUTO_CHECK_INTERVAL);
+                    if update_task
+                        .as_ref()
+                        .is_none_or(tokio::task::JoinHandle::is_finished)
+                    {
+                        let events_bg = events.clone();
+                        let repaint_bg = repaint.clone();
+                        update_task = Some(tokio::spawn(async move {
+                            let result = update::check_for_update()
+                                .await
+                                .map_err(|e| format!("{e:#}"));
+                            emit(
+                                &events_bg,
+                                &repaint_bg,
+                                BarEvent::UpdateCheckResult {
+                                    manual: false,
+                                    result,
+                                },
+                            );
+                        }));
+                    }
+                }
                 state = state_rx.recv() => {
                     if let Some(state) = state {
                         match state {
@@ -2917,10 +3800,8 @@ fn spawn_driver(
                                 if let Some(w) = &wake {
                                     w.set_phase(WakePhase::Standby);
                                 }
-                                if let Some(probe) = auth_probe.take() {
-                                    probe.abort();
-                                }
-                                auth_probe = Some(spawn_auth_probe(&events, &repaint));
+                                cancel_auth_probe(&mut auth_probe).await;
+                                auth_probe = Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
                             }
                             ConnectionState::Connecting => {
                                 if let Some(w) = &wake {
@@ -3058,6 +3939,11 @@ fn spawn_driver(
                                 && let Some(w) = &wake
                             {
                                 w.set_phase(WakePhase::Standby);
+                            }
+                        }
+                        BarAction::BarInput => {
+                            if let Some(session) = &active {
+                                let _ = session.control.try_send(ControlCommand::BarInput);
                             }
                         }
                         BarAction::SendText(text) => {
@@ -3248,7 +4134,19 @@ fn spawn_driver(
                                     )).await;
                                 }
                             }
+                            let prev_ink_ttl = base_opts.loaded_config.ink_ttl_secs.unwrap_or(0);
                             base_opts.apply_config(&cfg);
+                            let new_ink_ttl = cfg.ink_ttl_secs.unwrap_or(0);
+                            if cfg!(not(test)) || new_ink_ttl != prev_ink_ttl {
+                                crate::overlay::set_default_ink_ttl_secs(new_ink_ttl);
+                            }
+                            let next_auto_update = !cfg!(test) && base_opts.auto_update();
+                            if next_auto_update && !auto_update_enabled {
+                                update_timer
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + AUTO_CHECK_INITIAL_DELAY);
+                            }
+                            auto_update_enabled = next_auto_update;
                             let new_llm = base_opts.llm_config();
                             if active.is_some() && prev_llm != new_llm {
                                 let had_mic = active.as_ref().is_some_and(|s| s.has_mic);
@@ -3483,14 +4381,16 @@ fn spawn_driver(
                             emit_session(&events, &repaint, SessionEvent::Cleared);
                         }
                         BarAction::RunDiagnostics => {
+                            let accounts = base_opts.accounts.clone();
                             let wake_model_dir = base_opts.wake_config().model_dir;
                             let llm = base_opts.llm_config();
                             let stt = base_opts.stt_config();
                             let events = events.clone();
                             let repaint = repaint.clone();
                             tokio::spawn(async move {
-                                let report = crate::protocol::probe_report_with_llm_and_stt(
+                                let report = crate::protocol::probe_report_full(
                                     wake_model_dir.as_deref(),
+                                    Some(&accounts),
                                     &llm,
                                     &stt,
                                 )
@@ -3503,6 +4403,8 @@ fn spawn_driver(
                             });
                         }
                         BarAction::StartSignIn(method) => {
+                            cancel_auth_probe(&mut auth_probe).await;
+                            let accounts = base_opts.accounts.clone();
                             stop_sign_in(&mut active_sign_in).await;
                             let cancel = CancellationToken::new();
                             let cancel_child = cancel.clone();
@@ -3511,8 +4413,8 @@ fn spawn_driver(
                             let task = tokio::spawn(async move {
                                 let progress_events = events_bg.clone();
                                 let progress_repaint = repaint_bg.clone();
-                                let outcome = auth::sign_in(
-                                    method,
+                                let outcome = auth::sign_in_for(
+                                    &accounts, method,
                                     cancel_child.clone(),
                                     move |progress| {
                                         emit(
@@ -3540,7 +4442,7 @@ fn spawn_driver(
                                             &repaint_bg,
                                             BarEvent::SignInFailed(format!("{e:#}")),
                                         );
-                                        let status = auth::inspect_status().await;
+                                        let status = auth::inspect_status_for(&accounts).await;
                                         emit(&events_bg, &repaint_bg, BarEvent::AuthStatus(status));
                                     }
                                 }
@@ -3553,7 +4455,7 @@ fn spawn_driver(
                         }
                         BarAction::SignOut => {
                             stop_sign_in(&mut active_sign_in).await;
-                            match auth::sign_out() {
+                            match auth::sign_out_for(&base_opts.accounts) {
                                 Ok(removed) => {
                                     if removed {
                                         emit_session(
@@ -3574,16 +4476,171 @@ fn spawn_driver(
                                     );
                                 }
                             }
-                            if let Some(probe) = auth_probe.take() {
-                                probe.abort();
-                            }
-                            auth_probe = Some(spawn_auth_probe(&events, &repaint));
+                            cancel_auth_probe(&mut auth_probe).await;
+                            auth_probe = Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
                         }
-                        BarAction::RefreshAuth => {
-                            if let Some(probe) = auth_probe.take() {
-                                probe.abort();
+                        action @ (BarAction::RefreshAuth | BarAction::EditAccount(_)) => {
+                            let busy = active.is_some()
+                                || active_sign_in
+                                    .as_ref()
+                                    .is_some_and(|s| !s.task.is_finished());
+                            let (next, error) = match action {
+                                BarAction::EditAccount(_) if busy => (
+                                    None,
+                                    Some(
+                                        "Disconnect or finish signing in before switching accounts."
+                                            .into(),
+                                    ),
+                                ),
+                                BarAction::EditAccount(edit) => {
+                                    match base_opts.accounts.edit(edit) {
+                                        Ok(accounts) => {
+                                            base_opts.account = None;
+                                            (Some(accounts), None)
+                                        }
+                                        Err(e) => (None, Some(format!("{e:#}"))),
+                                    }
+                                }
+                                _ if busy => (Some(base_opts.accounts.clone()), None),
+                                _ => reload_accounts_with(&mut base_opts.account, |name| {
+                                    auth::Accounts::load(name, false)
+                                }),
+                            };
+                            if let Some(accounts) = next {
+                                cancel_auth_probe(&mut auth_probe).await;
+                                base_opts.accounts = accounts.clone();
+                                emit(&events, &repaint, BarEvent::AccountsChanged(Ok(accounts)));
+                                auth_probe =
+                                    Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
                             }
-                            auth_probe = Some(spawn_auth_probe(&events, &repaint));
+                            if let Some(err) = error {
+                                emit(&events, &repaint, BarEvent::AccountsChanged(Err(err)));
+                            }
+                        }
+                        BarAction::CheckForUpdates { manual } => {
+                            if update_task
+                                .as_ref()
+                                .is_none_or(tokio::task::JoinHandle::is_finished)
+                            {
+                                let events_bg = events.clone();
+                                let repaint_bg = repaint.clone();
+                                update_task = Some(tokio::spawn(async move {
+                                    let result = update::check_for_update()
+                                        .await
+                                        .map_err(|e| format!("{e:#}"));
+                                    emit(
+                                        &events_bg,
+                                        &repaint_bg,
+                                        BarEvent::UpdateCheckResult { manual, result },
+                                    );
+                                }));
+                            }
+                        }
+                        BarAction::InstallUpdate {
+                            release,
+                            install_kind,
+                        } => {
+                            if active.is_some() {
+                                emit(
+                                    &events,
+                                    &repaint,
+                                    BarEvent::UpdateFailed {
+                                        message: "Stop the active session before installing an update."
+                                            .into(),
+                                        release: Some(release),
+                                        install_kind: Some(install_kind),
+                                    },
+                                );
+                            } else if update_task
+                                .as_ref()
+                                .is_none_or(tokio::task::JoinHandle::is_finished)
+                            {
+                                let events_bg = events.clone();
+                                let repaint_bg = repaint.clone();
+                                let relaunch_slot = relaunch_after_exit.clone();
+                                update_task = Some(tokio::spawn(async move {
+                                    let progress_events = events_bg.clone();
+                                    let progress_repaint = repaint_bg.clone();
+                                    let staged = match update::download_and_verify_update(
+                                        &release,
+                                        move |progress| {
+                                            emit(
+                                                &progress_events,
+                                                &progress_repaint,
+                                                BarEvent::UpdateProgress(progress),
+                                            );
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        Ok(path) => path,
+                                        Err(e) => {
+                                            emit(
+                                                &events_bg,
+                                                &repaint_bg,
+                                                BarEvent::UpdateFailed {
+                                                    message: format!("{e:#}"),
+                                                    release: Some(release),
+                                                    install_kind: Some(install_kind),
+                                                },
+                                            );
+                                            return;
+                                        }
+                                    };
+                                    emit(
+                                        &events_bg,
+                                        &repaint_bg,
+                                        BarEvent::UpdateProgress(UpdateProgress::Launching),
+                                    );
+                                    let apply_res = match &install_kind {
+                                        InstallKind::LinuxAppImage { path } => {
+                                            update::replace_appimage_file(&staged, path).map(|()| {
+                                                *relaunch_slot
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner()) =
+                                                    Some(path.clone());
+                                                ApplyOutcome::ExitForInstaller
+                                            })
+                                        }
+                                        _ => update::apply_staged_update(
+                                            &staged,
+                                            &install_kind,
+                                            true,
+                                        ),
+                                    };
+                                    match apply_res {
+                                        Ok(ApplyOutcome::ExitForInstaller) => {
+                                            emit(
+                                                &events_bg,
+                                                &repaint_bg,
+                                                BarEvent::UpdateReadyToExit {
+                                                    tag: release.tag.clone(),
+                                                },
+                                            );
+                                        }
+                                        Ok(ApplyOutcome::LaunchedInteractiveInstaller) => {
+                                            emit(
+                                                &events_bg,
+                                                &repaint_bg,
+                                                BarEvent::UpdateInteractiveLaunched {
+                                                    tag: release.tag.clone(),
+                                                },
+                                            );
+                                        }
+                                        Err(e) => {
+                                            emit(
+                                                &events_bg,
+                                                &repaint_bg,
+                                                BarEvent::UpdateFailed {
+                                                    message: format!("{e:#}"),
+                                                    release: Some(release),
+                                                    install_kind: Some(install_kind),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }));
+                            }
                         }
                         BarAction::TestLlmConnection(cfg) => {
                             let tx = events.clone();
@@ -3698,6 +4755,9 @@ fn spawn_driver(
                         }
                         BarAction::Shutdown => {
                             drop(voice_recorder.take());
+                            if let Some(task) = update_task.take() {
+                                task.abort();
+                            }
                             if let Some(probe) = auth_probe.take() {
                                 probe.abort();
                             }
@@ -3714,6 +4774,9 @@ fn spawn_driver(
             }
         }
         drop(voice_recorder.take());
+        if let Some(task) = update_task.take() {
+            task.abort();
+        }
         if let Some(probe) = auth_probe.take() {
             probe.abort();
         }
@@ -3724,6 +4787,39 @@ fn spawn_driver(
         stop_active(&mut active).await;
         drop_preview(&mut preview).await;
     })
+}
+
+const BAR_INPUT_THROTTLE: Duration = Duration::from_millis(250);
+
+fn should_emit_bar_input(
+    connection: ConnectionState,
+    idle_timeout: Option<u32>,
+    last: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if idle_timeout.is_none() || connection != ConnectionState::Connected {
+        return false;
+    }
+    if last.is_some_and(|prev| now.saturating_duration_since(prev) < BAR_INPUT_THROTTLE) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnboardingAction {
+    OpenModelSettings,
+    UseLocalOllama,
+    TryOverlayDemo,
+}
+
+fn update_install_action_label(kind: &InstallKind) -> &'static str {
+    if kind.is_silent_auto_install() {
+        "一键更新并重启"
+    } else {
+        "下载并安装"
+    }
 }
 
 struct BarApp {
@@ -3741,10 +4837,18 @@ struct BarApp {
     keep_on_top: Option<bool>,
     quitting: bool,
     requested_size: Vec2,
+    requested_at: Instant,
+    resize_retries: u8,
     prompt_open: bool,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
     copied_until: Option<(&'static str, Instant)>,
+    last_bar_input: Option<Instant>,
+    global_hotkey: hotkey::GlobalHotkeyHandle,
+    global_hotkey_enabled: bool,
+    hotkey_callback: Option<hotkey::HotkeyCallback>,
+    #[cfg(windows)]
+    windows_drag: windows_drag::WindowsDragController,
 }
 
 impl BarApp {
@@ -3773,10 +4877,17 @@ impl BarApp {
             let _ = actions.send(action);
         }
         #[cfg(target_os = "linux")]
-        let keep_on_top =
-            (is_x11_window_session() && supports_above().unwrap_or(false)).then_some(false);
-        #[cfg(not(target_os = "linux"))]
+        let keep_on_top = (is_x11_window_session() && supports_above().unwrap_or(false))
+            .then_some(state.settings.keep_on_top);
+        #[cfg(windows)]
+        let keep_on_top = Some(state.settings.keep_on_top);
+        #[cfg(not(any(target_os = "linux", windows)))]
         let keep_on_top = None;
+        let initial_width = if state.expanded {
+            expanded_bar_width(state.base_opts.mode)
+        } else {
+            BAR_WIDTH_COMPACT
+        };
         let initial_tray = state.tray_state();
         tray.update(initial_tray);
         Self {
@@ -3793,11 +4904,48 @@ impl BarApp {
             tray,
             last_tray_state: Some(initial_tray),
             quitting: false,
-            requested_size: Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL),
+            requested_size: Vec2::new(initial_width, BAR_HEIGHT_INITIAL),
+            requested_at: Instant::now(),
+            resize_retries: 0,
             prompt_open: false,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
             copied_until: None,
+            last_bar_input: None,
+            global_hotkey: hotkey::GlobalHotkeyHandle::disabled(),
+            global_hotkey_enabled: false,
+            hotkey_callback: None,
+            #[cfg(windows)]
+            windows_drag: windows_drag::WindowsDragController::default(),
+        }
+    }
+
+    fn with_global_hotkey(mut self, callback: hotkey::HotkeyCallback) -> Self {
+        self.hotkey_callback = Some(callback);
+        self.sync_global_hotkey();
+        self
+    }
+
+    fn sync_global_hotkey(&mut self) {
+        let Some(callback) = self.hotkey_callback.as_ref() else {
+            return;
+        };
+        let desired = self.state.settings.global_hotkey;
+        if desired == self.global_hotkey_enabled {
+            return;
+        }
+        if desired {
+            self.global_hotkey = hotkey::GlobalHotkeyHandle::start(Arc::clone(callback));
+            self.global_hotkey_enabled = true;
+            if cfg!(windows) && !self.global_hotkey.is_active() {
+                self.state.push_log(
+                    LogKind::Warning,
+                    "全局呼出快捷键 Alt+Shift+Space 注册失败（可能已被其他程序占用），已自动降级",
+                );
+            }
+        } else {
+            self.global_hotkey.stop();
+            self.global_hotkey_enabled = false;
         }
     }
 
@@ -3809,6 +4957,14 @@ impl BarApp {
         }
     }
 
+    fn start_bar_drag(&mut self, handle: &egui::Response) {
+        #[cfg(windows)]
+        let start_native = || self.windows_drag.start_caption_drag();
+        #[cfg(not(windows))]
+        let start_native = || NativeDragOutcome::Fallback;
+        dispatch_bar_drag(handle, start_native);
+    }
+
     fn apply_saved_config(&mut self, ctx: &egui::Context, cfg: &ConfigFile) {
         let action = self.state.apply_saved_config(cfg);
         let new_palette = Palette::for_theme(self.state.base_opts.bar_theme());
@@ -3816,6 +4972,21 @@ impl BarApp {
             self.palette = new_palette;
             configure_visuals(ctx, &self.palette);
         }
+        if let Some(slot) = &mut self.keep_on_top {
+            let next_on_top = self.state.settings.keep_on_top;
+            if *slot != next_on_top {
+                *slot = next_on_top;
+                if self.state.pending_confirm.is_none() {
+                    let level = if next_on_top {
+                        egui::WindowLevel::AlwaysOnTop
+                    } else {
+                        egui::WindowLevel::Normal
+                    };
+                    ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+                }
+            }
+        }
+        self.sync_global_hotkey();
         self.dispatch(action);
         ctx.request_repaint();
     }
@@ -3836,8 +5007,11 @@ impl BarApp {
         let _ = self.actions.send(action);
     }
 
-    fn quit_app(&mut self, ctx: &egui::Context) {
+    fn quit_app(&mut self, ctx: &egui::Context, reason: &str) {
+        crate::output::append_runtime_log("BAR", &format!("quit_app reason={reason}"));
         self.quitting = true;
+        self.global_hotkey.stop();
+        self.global_hotkey_enabled = false;
         self.flush_settings(ctx);
         self.position_tracker.flush_now();
         self.dispatch(BarAction::Shutdown);
@@ -3855,7 +5029,7 @@ impl BarApp {
 
     fn apply_effect(&mut self, ctx: &egui::Context, effect: TrayCommandEffect) {
         if effect.quit {
-            self.quit_app(ctx);
+            self.quit_app(ctx, "effect_quit");
             return;
         }
         if let Some(action) = effect.action {
@@ -3889,6 +5063,36 @@ impl BarApp {
         }
     }
 
+    fn sync_confirm_attention(&mut self, ctx: &egui::Context) {
+        let current_confirm_id = self
+            .state
+            .pending_confirm
+            .as_ref()
+            .map(|req| req.command_id.clone());
+        if current_confirm_id != self.last_confirm_id {
+            if current_confirm_id.is_some() {
+                if !self.state.bar_visible {
+                    self.state.bar_visible = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                }
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+                ctx.request_repaint();
+            } else if self.keep_on_top == Some(false) {
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
+                    egui::WindowLevel::Normal,
+                ));
+            }
+            self.last_confirm_id = current_confirm_id;
+        }
+    }
+
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.events.try_recv() {
             if let Some(effect) = self.state.apply_bar_event(event) {
@@ -3901,7 +5105,7 @@ impl BarApp {
         let p = self.palette;
         if self.state.double_escape.armed_at(now) {
             return Some(
-                RichText::new("Press Esc again for emergency stop!")
+                RichText::new("再按一次 Esc 立即急停！")
                     .size(12.0)
                     .color(p.amber),
             );
@@ -3931,16 +5135,16 @@ impl BarApp {
         let close = button(ui, "×", p.ghost_tint(), Lead::None, true, ButtonSpec::CLOSE);
         if close
             .on_hover_text(if hide_on_close {
-                "Hide to system tray"
+                "最小化到系统托盘"
             } else {
-                "Close control bar"
+                "关闭控制栏"
             })
             .clicked()
         {
             if hide_on_close {
                 self.hide_to_tray(ctx);
             } else {
-                self.quit_app(ctx);
+                self.quit_app(ctx, "close_button");
             }
         }
 
@@ -3954,9 +5158,9 @@ impl BarApp {
             ButtonSpec::CLOSE,
         )
         .on_hover_text(if expanded {
-            "Hide controls"
+            "收起控制面板"
         } else {
-            "Show controls and log"
+            "展开控制面板与运行日志"
         });
         if toggle.clicked() {
             if expanded {
@@ -3982,6 +5186,13 @@ impl BarApp {
         }
 
         if !self.state.uses_custom_llm() {
+            if self.state.base_opts.transport() == Transport::Chrome {
+                return ui
+                    .label(RichText::new("Chromium").size(12.0).color(p.muted))
+                    .on_hover_text("Text only · microphone, system audio and wake word off")
+                    .rect
+                    .left();
+            }
             let mic = mic_button(ui, &p, &self.state, self.mic_smoother.value());
             if mic.clicked()
                 && let Some(action) = self.state.toggle_mic()
@@ -4020,13 +5231,44 @@ impl BarApp {
         } else {
             hint
         };
+        let prompt_id = ui.make_persistent_id("bar_prompt_input");
+        let focused_before = ui.memory(|m| m.has_focus(prompt_id));
+        let mut history_navigated = false;
+        if focused_before {
+            let (arrow_up, arrow_down) = ui.input(|i| {
+                let no_mods = !i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command;
+                (
+                    no_mods && i.key_pressed(Key::ArrowUp),
+                    no_mods && i.key_pressed(Key::ArrowDown),
+                )
+            });
+            if arrow_up {
+                history_navigated = self.state.navigate_prompt_history(true);
+            } else if arrow_down {
+                history_navigated = self.state.navigate_prompt_history(false);
+            }
+        }
         let input = ui.add_sized(
             Vec2::new(ui.available_width(), ButtonSpec::SEND.height),
             TextEdit::singleline(&mut self.state.prompt_draft)
+                .id(prompt_id)
                 .font(FontId::proportional(14.0))
                 .hint_text(RichText::new(hint).color(p.faint))
                 .margin(Margin::symmetric(10, 7)),
         );
+        if history_navigated {
+            let char_len = self.state.prompt_draft.chars().count();
+            if let Some(mut edit_state) = egui::text_edit::TextEditState::load(ui.ctx(), prompt_id)
+            {
+                let end = egui::text::CCursor::new(char_len);
+                edit_state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                edit_state.store(ui.ctx(), prompt_id);
+            }
+        } else if input.changed() {
+            self.state.reset_prompt_history_navigation();
+        }
         let enter_pressed = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if enter_pressed || send_clicked {
             if !self.state.prompt_draft.trim().is_empty()
@@ -4050,6 +5292,11 @@ impl BarApp {
         if self.state.pane != pane {
             self.flush_settings(ctx);
             self.state.pane = pane;
+            if pane == Some(BarPane::History) {
+                self.state.refresh_history();
+            } else if pane == Some(BarPane::Skills) {
+                self.state.refresh_skills();
+            }
         }
         ctx.request_repaint();
     }
@@ -4076,21 +5323,31 @@ impl BarApp {
         if self.state.session_context_dirty() {
             match preview {
                 Some(line) => {
-                    format!("Unapplied session context edits — click to inject\n{line}")
+                    format!("会话上下文有未生效修改 — 点击立即注入\n{line}")
                 }
-                None => "Session context cleared — click to inject update".to_owned(),
+                None => "会话上下文已清空 — 点击同步更新".to_owned(),
             }
         } else if let Some(line) = preview {
-            format!("Transient session context active — click to edit\n{line}")
+            format!("当前会话临时上下文生效中 — 点击编辑\n{line}")
         } else {
-            "Transient session context — click to edit".to_owned()
+            "当前会话临时上下文 — 点击编辑".to_owned()
         }
     }
 
-    fn confirm_banner_ui(&mut self, ui: &mut egui::Ui) {
+    fn confirm_banner_ui(&mut self, ui: &mut egui::Ui, now: Instant) {
+        if let Some(action) = self.state.poll_confirm_timeout(now) {
+            self.dispatch(action);
+            ui.ctx().request_repaint();
+            return;
+        }
         let Some(req) = self.state.pending_confirm.clone() else {
             return;
         };
+        let remaining_secs = self
+            .state
+            .confirm_remaining_secs(now)
+            .unwrap_or_else(|| CONFIRM_FAILSAFE_TIMEOUT.as_secs());
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
         let p = self.palette;
         let mut decision: Option<bool> = None;
         Frame::new()
@@ -4103,14 +5360,24 @@ impl BarApp {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("CONFIRMATION REQUIRED")
-                            .size(10.5)
+                        RichText::new("高危操作需人工确认")
+                            .size(11.0)
                             .strong()
                             .color(p.amber),
                     );
+                    ui.label(
+                        RichText::new(format!("{remaining_secs}s 后自动拒绝"))
+                            .size(11.0)
+                            .strong()
+                            .color(if remaining_secs <= 10 {
+                                p.red_text
+                            } else {
+                                p.amber
+                            }),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new("Y Allow · N Deny · Esc×2 Stop")
+                            RichText::new("Y 允许 · N 拒绝 · 双按 Esc 急停")
                                 .size(10.5)
                                 .color(p.muted),
                         );
@@ -4130,24 +5397,24 @@ impl BarApp {
                         let allow = action_button(
                             ui,
                             &p,
-                            "Allow",
+                            "允许执行 (Y)",
                             p.primary_tint(),
                             true,
                             ButtonSpec::ACTION,
                         )
-                        .on_hover_text("Allow this action (Y or Alt+A)");
+                        .on_hover_text("允许执行本次操作（快捷键 Y 或 Alt+A）");
                         if allow.clicked() {
                             decision = Some(true);
                         }
                         let deny = action_button(
                             ui,
                             &p,
-                            "Deny",
+                            "拒绝拦截 (N)",
                             p.danger_tint(),
                             true,
                             ButtonSpec::ACTION,
                         )
-                        .on_hover_text("Deny this action (N or Alt+D)");
+                        .on_hover_text("拒绝并拦截本次操作（快捷键 N 或 Alt+D）");
                         if deny.clicked() {
                             decision = Some(false);
                         }
@@ -4172,10 +5439,8 @@ impl BarApp {
                         .alt_text("LDive — Landdive")
                         .sense(Sense::drag()),
                 )
-                .on_hover_text("Drag to move");
-            if mark.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
+                .on_hover_text("按住拖动移动控制栏位置");
+            self.start_bar_drag(&mark);
             if self.state.has_session_context() || self.state.session_context_dirty() {
                 let tint = if self.state.session_context_dirty() {
                     p.warning_tint()
@@ -4199,6 +5464,10 @@ impl BarApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.window_controls(ui, ctx);
                 if let Some(visible) = self.state.live_overlay {
+                    let clear = overlay_clear_button(ui, &self.palette);
+                    if clear.clicked() {
+                        self.dispatch(BarAction::ClearOverlay);
+                    }
                     let eye = overlay_eye_button(ui, &self.palette, visible);
                     if eye.clicked()
                         && let Some(action) = self.state.toggle_overlay_visibility()
@@ -4208,9 +5477,13 @@ impl BarApp {
                 }
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let prompt_hint = if self.state.uses_custom_llm() {
-                    "输入指令操控桌面…"
+                    if self.state.is_active() {
+                        "随时输入纠偏（/new 切新任务 · stop 停止）"
+                    } else {
+                        "输入指令操控桌面…"
+                    }
                 } else {
-                    "Ask Skydive…"
+                    "输入指令操控桌面…"
                 };
                 let input = self.prompt_field(ui, prompt_hint, false);
                 // egui keeps widget focus after the window loses it.
@@ -4220,7 +5493,7 @@ impl BarApp {
             });
         });
         if self.state.pending_confirm.is_some() {
-            self.confirm_banner_ui(ui);
+            self.confirm_banner_ui(ui, now);
             if self.state.double_escape.armed_at(now)
                 && let Some(status) = self.status_text(now)
             {
@@ -4233,6 +5506,215 @@ impl BarApp {
         if self.state.sign_in.is_visible() {
             self.sign_in_panel_ui(ui, ctx, now);
         }
+        if self.state.update.show_banner() {
+            self.update_banner_ui(ui);
+        }
+    }
+
+    fn update_banner_ui(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let update_state = self.state.update.clone();
+        let session_active = self.state.is_active();
+        Frame::new()
+            .fill(p.log_bg)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                match update_state {
+                    UpdateUiState::Available {
+                        release,
+                        install_kind,
+                        ..
+                    } => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("发现新版本：Landdive {}", release.tag))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            if install_kind.can_self_update() && release.has_verifiable_asset() {
+                                let enabled = !session_active;
+                                let tint = if enabled {
+                                    p.primary_tint()
+                                } else {
+                                    p.disabled(p.primary_tint())
+                                };
+                                let hint = if enabled {
+                                    if install_kind.is_silent_auto_install() {
+                                        "下载安装包、校验 SHA-256、静默安装并重启 Landdive"
+                                    } else {
+                                        "下载安装包、校验 SHA-256 并启动 Windows 安装程序"
+                                    }
+                                } else {
+                                    "请先停止当前任务后再更新"
+                                };
+                                if action_button(
+                                    ui,
+                                    &p,
+                                    update_install_action_label(&install_kind),
+                                    tint,
+                                    enabled,
+                                    ButtonSpec::CHIP,
+                                )
+                                .on_hover_text(hint)
+                                .clicked()
+                                    && let Some(action) = self.state.start_update_install()
+                                {
+                                    self.dispatch(action);
+                                }
+                            }
+                            if action_button(
+                                ui,
+                                &p,
+                                "更新日志",
+                                p.secondary_tint(),
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .on_hover_text("在浏览器中查看 GitHub Release 更新说明")
+                            .clicked()
+                                && let Err(e) = auth::open_browser_url(&release.html_url)
+                            {
+                                self.state.status_line = format!("无法打开浏览器：{e:#}");
+                                self.state.status_tone = Tone::Warning;
+                            }
+                            if button(
+                                ui,
+                                "稍后提醒",
+                                p.ghost_tint(),
+                                Lead::None,
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .clicked()
+                            {
+                                self.state.update.dismiss();
+                            }
+                        });
+                        if let Some(hint) = install_kind.management_hint() {
+                            ui.label(RichText::new(hint).size(11.5).color(p.muted));
+                        }
+                    }
+                    UpdateUiState::Downloading {
+                        release,
+                        downloaded,
+                        total,
+                        ..
+                    } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            let detail = if let Some(total) = total.filter(|t| *t > 0) {
+                                let pct = downloaded.saturating_mul(100) / total;
+                                format!("正在下载 Landdive {}… {pct}%", release.tag)
+                            } else if downloaded > 0 {
+                                let mb = downloaded as f64 / (1024.0 * 1024.0);
+                                format!("正在下载 Landdive {}… {mb:.1} MB", release.tag)
+                            } else {
+                                format!("正在下载 Landdive {}…", release.tag)
+                            };
+                            ui.label(RichText::new(detail).size(12.0).color(p.text));
+                        });
+                    }
+                    UpdateUiState::Verifying { release, .. } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(format!(
+                                    "正在校验 Landdive {} 的 SHA-256…",
+                                    release.tag
+                                ))
+                                .size(12.0)
+                                .color(p.text),
+                            );
+                        });
+                    }
+                    UpdateUiState::Installing { tag } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(format!(
+                                    "正在启动 Landdive {tag} 更新并重启…"
+                                ))
+                                .size(12.0)
+                                .color(p.text),
+                            );
+                        });
+                    }
+                    UpdateUiState::Error {
+                        message,
+                        release,
+                        install_kind,
+                    } => {
+                        ui.label(
+                            RichText::new(format!("更新失败：{message}"))
+                                .size(12.0)
+                                .color(p.red_text),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if let (Some(rel), Some(kind)) = (&release, &install_kind)
+                                && kind.can_self_update()
+                                && rel.has_verifiable_asset()
+                            {
+                                let enabled = !session_active;
+                                let tint = if enabled {
+                                    p.primary_tint()
+                                } else {
+                                    p.disabled(p.primary_tint())
+                                };
+                                if action_button(
+                                    ui,
+                                    &p,
+                                    "重试",
+                                    tint,
+                                    enabled,
+                                    ButtonSpec::CHIP,
+                                )
+                                .clicked()
+                                    && let Some(action) = self.state.start_update_install()
+                                {
+                                    self.dispatch(action);
+                                }
+                            }
+                            let url = release
+                                .as_ref()
+                                .map(|r| r.html_url.as_str())
+                                .unwrap_or(RELEASES_PAGE_URL);
+                            if action_button(
+                                ui,
+                                &p,
+                                "查看发布页",
+                                p.secondary_tint(),
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .clicked()
+                                && let Err(e) = auth::open_browser_url(url)
+                            {
+                                self.state.status_line = format!("无法打开浏览器：{e:#}");
+                                self.state.status_tone = Tone::Warning;
+                            }
+                            if button(
+                                ui,
+                                "关闭",
+                                p.ghost_tint(),
+                                Lead::None,
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .clicked()
+                            {
+                                self.state.update.dismiss();
+                            }
+                        });
+                    }
+                    UpdateUiState::Idle
+                    | UpdateUiState::Checking { .. }
+                    | UpdateUiState::UpToDate { .. } => {}
+                }
+            });
     }
 
     fn auth_badge_ui(&mut self, ui: &mut egui::Ui) -> Option<f32> {
@@ -4300,6 +5782,11 @@ impl BarApp {
             ),
             AuthStatus::Unknown => return None,
         };
+        let hint = if let Some(profile) = &self.state.base_opts.accounts.current {
+            format!("{} · {hint}", profile.name)
+        } else {
+            hint
+        };
         let resp = button(ui, &label, tint, lead, true, ButtonSpec::GHOST).on_hover_text(hint);
         if resp.clicked() {
             self.state.settings.tab = SettingsTab::Account;
@@ -4365,7 +5852,7 @@ impl BarApp {
                     SignInUiState::BrowserPending { auth_url } => {
                         ui.label(
                             RichText::new(
-                                "Complete ChatGPT sign-in in your browser to connect Freefall.",
+                                "请在浏览器中完成 ChatGPT 登录以连接 Landdive。",
                             )
                             .size(12.0)
                             .color(p.text),
@@ -4374,7 +5861,7 @@ impl BarApp {
                             if action_button(
                                 ui,
                                 &p,
-                                "Open browser",
+                                "打开浏览器",
                                 p.primary_tint(),
                                 true,
                                 ButtonSpec::CHIP,
@@ -4382,13 +5869,13 @@ impl BarApp {
                             .clicked()
                                 && let Err(e) = auth::open_browser_url(&auth_url)
                             {
-                                self.state.status_line = format!("Could not open browser: {e:#}");
+                                self.state.status_line = format!("无法打开浏览器：{e:#}");
                                 self.state.status_tone = Tone::Warning;
                             }
                             let copy_label = if self.is_copied("auth_url", now) {
-                                "Copied!"
+                                "已复制"
                             } else {
-                                "Copy link"
+                                "复制链接"
                             };
                             if action_button(
                                 ui,
@@ -4554,8 +6041,12 @@ impl BarApp {
             });
     }
 
-    fn onboarding_card_ui(ui: &mut egui::Ui, p: &Palette, clickable: bool) -> bool {
-        let mut clicked = false;
+    fn onboarding_card_ui(
+        ui: &mut egui::Ui,
+        p: &Palette,
+        in_llm_tab: bool,
+    ) -> Option<OnboardingAction> {
+        let mut action = None;
         let fill = if p.dark {
             Color32::from_rgb(20, 44, 68)
         } else {
@@ -4570,36 +6061,102 @@ impl BarApp {
             .fill(fill)
             .stroke(Stroke::new(1.0, stroke))
             .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(10, 7))
+            .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "快速上手：① 点选下方厂商预设 → ② 粘贴 API Key（或选本地 Ollama 免密）→ ③ 点击「测试连接」通过即可操控桌面",
-                            )
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                let headline = if in_llm_tab {
+                    "快速配置指南：① 点选下方厂商预设 → ② 粘贴 API Key（或切换本地免费 Ollama）→ ③ 点击「测试连接」通过即可操控桌面"
+                } else {
+                    "欢迎使用 Landdive · 尚未配置视觉大模型，请选择下方任意入口快速上手："
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(headline)
                             .size(11.5)
+                            .strong()
                             .color(p.accent),
-                        )
-                        .wrap(),
-                    );
-                    if clickable
+                    )
+                    .wrap(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if !in_llm_tab
                         && button(
                             ui,
-                            "去配置模型 →",
+                            "配置第三方模型 / API Key",
                             p.primary_tint(),
                             Lead::None,
                             true,
                             ButtonSpec::CHIP,
                         )
+                        .on_hover_text("直达「设置 → 模型配置」选择厂商预设并填入 API Key")
                         .clicked()
                     {
-                        clicked = true;
+                        action = Some(OnboardingAction::OpenModelSettings);
+                    }
+                    if button(
+                        ui,
+                        "本地免费 Ollama 离线启动",
+                        p.accent_tint(),
+                        Lead::None,
+                        true,
+                        ButtonSpec::CHIP,
+                    )
+                    .on_hover_text("一键切换为本地 Ollama 端点，无需 API Key 即可离线运行")
+                    .clicked()
+                    {
+                        action = Some(OnboardingAction::UseLocalOllama);
+                    }
+                    if button(
+                        ui,
+                        "体验透明画布 Demo（零 Key）",
+                        p.secondary_tint(),
+                        Lead::None,
+                        true,
+                        ButtonSpec::CHIP,
+                    )
+                    .on_hover_text("无需模型密钥，直接在桌面绘制点击穿透透明标注示例")
+                    .clicked()
+                    {
+                        action = Some(OnboardingAction::TryOverlayDemo);
                     }
                 });
+                let privacy_note = if cfg!(windows) {
+                    "隐私告知：仅在你主动点击开始后才将屏幕画面发往所选模型端点，API Key 通过 Windows DPAPI 加密保存在本机。"
+                } else {
+                    "隐私告知：仅在你主动点击开始后才将屏幕画面发往所选模型端点，API Key 仅保存在本机配置文件。"
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(privacy_note).size(10.5).color(p.muted)).wrap(),
+                );
             });
-        clicked
+        action
+    }
+
+    fn handle_onboarding_action(&mut self, ctx: &egui::Context, action: OnboardingAction) {
+        match action {
+            OnboardingAction::OpenModelSettings => {
+                self.state.settings.tab = SettingsTab::Llm;
+                self.set_pane(ctx, Some(BarPane::Settings));
+            }
+            OnboardingAction::UseLocalOllama => {
+                self.state.settings.llm.apply_preset("ollama");
+                self.state.settings.llm_test_state = LlmTestState::Idle;
+                self.save_settings_now(ctx);
+                self.state.settings.tab = SettingsTab::Llm;
+                self.set_pane(ctx, Some(BarPane::Settings));
+                self.state.status_line =
+                    "已切换至本地免费 Ollama（免 API Key），请确保本机 Ollama 服务已启动".into();
+                self.state.status_tone = Tone::Info;
+            }
+            OnboardingAction::TryOverlayDemo => {
+                self.state.overlay = true;
+                self.dispatch(BarAction::TestOverlay { overlay: true });
+                self.state.status_line =
+                    "已开启透明画布 Demo 预览（零 Key），点击「清空画布」可清除".into();
+                self.state.status_tone = Tone::Info;
+            }
+        }
     }
 
     fn expanded_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, now: Instant) {
@@ -4612,9 +6169,7 @@ impl BarApp {
                     .alt_text("LDive — Landdive")
                     .sense(Sense::drag()),
             );
-            if wordmark.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
+            self.start_bar_drag(&wordmark);
             let mode_resp = ui.label(RichText::new(self.mode_badge()).size(11.5).color(p.muted));
             let mut drag_left = mode_resp.rect.right();
             if self.state.has_session_context() || self.state.session_context_dirty() {
@@ -4652,26 +6207,23 @@ impl BarApp {
         if drag_rect.width() > 0.0 {
             let drag_handle =
                 ui.interact(drag_rect, ui.scope_id().with("drag_handle"), Sense::drag());
-            if drag_handle.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
+            self.start_bar_drag(&drag_handle);
         }
 
         if self.state.pending_confirm.is_some() {
-            self.confirm_banner_ui(ui);
+            self.confirm_banner_ui(ui, now);
         }
 
         // First-launch onboarding banner when custom LLM is not yet configured (hides once ready
-        // or when already inside Settings -> 模型与大脑 where the card is rendered inline).
+        // or when already inside Settings -> 模型配置 where the card is rendered inline).
         let in_llm_tab = self.state.pane == Some(BarPane::Settings)
             && self.state.settings.tab == SettingsTab::Llm;
         if self.state.uses_custom_llm()
             && !self.state.active_llm_config().is_ready()
             && !in_llm_tab
-            && Self::onboarding_card_ui(ui, &p, true)
+            && let Some(action) = Self::onboarding_card_ui(ui, &p, false)
         {
-            self.state.settings.tab = SettingsTab::Llm;
-            self.set_pane(ctx, Some(BarPane::Settings));
+            self.handle_onboarding_action(ctx, action);
         }
 
         ui.horizontal(|ui| {
@@ -4728,9 +6280,13 @@ impl BarApp {
                     }
                 }
                 let prompt_hint = if self.state.uses_custom_llm() {
-                    "输入指令操控桌面…（Enter 连接或发送）"
+                    if self.state.is_active() {
+                        "随时输入实时纠偏（不中断上下文 · /new 切新任务 · stop 停止）"
+                    } else {
+                        "输入指令操控桌面…（Enter 连接或发送）"
+                    }
                 } else {
-                    "向 Skydive 发送指令…（Enter 连接或发送）"
+                    "输入指令操控桌面…（Enter 连接或发送）"
                 };
                 self.prompt_field(ui, prompt_hint, send.clicked());
             });
@@ -4746,42 +6302,81 @@ impl BarApp {
         let session_running = self.state.is_active();
         let active_llm = self.state.active_llm_config();
         let uses_custom_llm = !active_llm.is_skydive();
+        let native_audio = self.state.base_opts.transport() == Transport::Rust;
         let wake_cfg = self.state.base_opts.wake_config();
-        let wake_hint = format!(
-            "Listen locally for “{}” to start and “{}” to stop (configurable in Settings / config.toml)",
-            wake_cfg.primary_start_phrase(),
-            wake_cfg.primary_stop_phrase()
-        );
+        let wake_hint = if native_audio {
+            format!(
+                "本地监听唤醒词“{}”开始、说“{}”停止（可在设置或 config.toml 修改）",
+                wake_cfg.primary_start_phrase(),
+                wake_cfg.primary_stop_phrase()
+            )
+        } else {
+            "Chromium 传输模式下不可用本地唤醒词（--transport chrome）".to_owned()
+        };
         let mut quick_save_settings = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
 
             let mut prefs_changed = false;
             if uses_custom_llm {
-                let mode_label = format!("模式: {}", active_llm.agent_mode.short_label());
+                let locked_mode = self.state.enterprise_policy.force_agent_mode;
+                let mode_label = if locked_mode.is_some() {
+                    format!("模式: {} (锁定)", active_llm.agent_mode.short_label())
+                } else {
+                    format!("模式: {}", active_llm.agent_mode.short_label())
+                };
                 let mode_tint = match active_llm.agent_mode {
                     AgentMode::Drive => p.accent_tint(),
                     AgentMode::Guide => p.ok_tint(),
                     AgentMode::DryRun => p.warning_tint(),
+                };
+                let mode_hover = if let Some(locked) = locked_mode {
+                    format!(
+                        "组织安全策略已将运行模式只读锁定为 {}，无法手动切换",
+                        locked.label()
+                    )
+                } else {
+                    "快速切换模式：Drive（自动操控）> Guide（仅屏幕标注）> Dry-run（演练预览），保存后立即生效"
+                        .to_owned()
                 };
                 if button(
                     ui,
                     &mode_label,
                     mode_tint,
                     Lead::None,
-                    true,
+                    locked_mode.is_none(),
                     ButtonSpec::CHIP,
                 )
-                .on_hover_text(
-                    "快速切换模式：Drive（自动操控）> Guide（仅屏幕标注）> Dry-run（演练预览），保存后立即生效",
-                )
+                .on_hover_text(mode_hover)
                 .clicked()
                 {
                     self.state.cycle_agent_mode();
                     quick_save_settings = true;
                 }
+                let game_on = active_llm.realtime_game_mode;
+                let game_tint = if game_on {
+                    p.ok_tint()
+                } else {
+                    p.off_tint()
+                };
+                if button(
+                    ui,
+                    if game_on { "游戏低延迟: 开" } else { "游戏低延迟" },
+                    game_tint,
+                    Lead::None,
+                    true,
+                    ButtonSpec::CHIP,
+                )
+                .on_hover_text(
+                    "一键开关游戏实时模式：跳 UIA、双帧对比、坐标网格、红黄落点自纠偏、零思考降延迟、不限步数",
+                )
+                .clicked()
+                {
+                    self.state.toggle_game_mode();
+                    quick_save_settings = true;
+                }
             }
-            if !uses_custom_llm && system_audio_supported(self.state.base_opts.mode) {
+            if !uses_custom_llm && native_audio && system_audio_supported(self.state.base_opts.mode) {
                 prefs_changed = toggle_chip(
                     ui,
                     &p,
@@ -4794,19 +6389,21 @@ impl BarApp {
                 .clicked();
             }
 
-            let mut wake_selected = self.state.wake_word;
-            let wake_btn = toggle_chip(
-                ui,
-                &p,
-                &mut wake_selected,
-                "唤醒词",
-                true,
-                self.state.wake_word && !self.state.wake_ready,
-            )
-            .on_hover_text(&wake_hint);
-            if wake_btn.clicked() {
-                let action = self.state.toggle_wake_word(wake_selected);
-                self.dispatch(action);
+            if !uses_custom_llm {
+                let mut wake_selected = self.state.wake_word;
+                let wake_btn = toggle_chip(
+                    ui,
+                    &p,
+                    &mut wake_selected,
+                    "唤醒词",
+                    native_audio,
+                    self.state.wake_word && !self.state.wake_ready,
+                )
+                .on_hover_text(&wake_hint);
+                if native_audio && wake_btn.clicked() {
+                    let action = self.state.toggle_wake_word(wake_selected);
+                    self.dispatch(action);
+                }
             }
 
             let overlay_supported = self.state.base_opts.mode != Mode::Android;
@@ -4819,7 +6416,9 @@ impl BarApp {
                 !session_running && overlay_supported,
                 false,
             )
-            .on_hover_text(if actions {
+            .on_hover_text(if self.state.base_opts.mode == Mode::Ios {
+                "在本机显示 iOS 设备的实时标注与回复"
+            } else if actions {
                 "开启点击穿透透明画布与 @ff 快捷动作"
             } else {
                 "开启点击穿透桌面透明标注画布"
@@ -4880,18 +6479,25 @@ impl BarApp {
                     self.dispatch(BarAction::ClearOverlay);
                 }
 
+                let can_test = self.state.can_test_overlay();
                 let test = action_button(
                     ui,
                     &p,
                     "测试画布",
                     p.accent_tint(),
-                    self.state.overlay,
+                    can_test,
                     ButtonSpec::CHIP,
                 );
-                if test
-                    .on_hover_text("在桌面绘制本地示例点击穿透标注框与文字卡片")
-                    .clicked()
-                {
+                let test_hint = if self.state.base_opts.mode == Mode::Ios {
+                    if can_test {
+                        "在当前活动的 iPhone 镜像窗口上绘制示例标注框与文字"
+                    } else {
+                        "请将 iOS 显示方式设为「实时镜像窗口」并连接后再测试画布"
+                    }
+                } else {
+                    "在桌面绘制本地示例点击穿透标注框与文字卡片"
+                };
+                if test.on_hover_text(test_hint).clicked() {
                     self.dispatch(BarAction::TestOverlay {
                         overlay: self.state.overlay,
                     });
@@ -4932,6 +6538,9 @@ impl BarApp {
         if self.state.sign_in.is_visible() {
             self.sign_in_panel_ui(ui, ctx, now);
         }
+        if self.state.update.show_banner() {
+            self.update_banner_ui(ui);
+        }
 
         ui.horizontal(|ui| {
             let has_ctx = self.state.has_session_context();
@@ -4969,14 +6578,24 @@ impl BarApp {
             let log_label = format!("运行日志 ({})", self.state.logs.len());
             let show_planner =
                 !uses_custom_llm || self.state.base_opts.planner_enabled() || cfg!(test);
-            let mut pane_buttons: Vec<(BarPane, &str, &str)> = Vec::with_capacity(3);
+            let mut pane_buttons: Vec<(BarPane, &str, &str)> = Vec::with_capacity(5);
             if show_planner {
                 pane_buttons.push((
                     BarPane::Planner,
                     "规划器",
-                    "查看 Skydive 规划器进度汇报并调整复盘间隔",
+                    "查看规划器进度汇报并调整复盘间隔",
                 ));
             }
+            pane_buttons.push((
+                BarPane::Skills,
+                "技能库",
+                "浏览内置与自定义桌面视觉 SOP 技能，支持关键词筛选、新建与一键执行",
+            ));
+            pane_buttons.push((
+                BarPane::History,
+                "任务历史",
+                "查看最近 50 条任务执行记录、费用耗时并一键再次执行或存为技能",
+            ));
             pane_buttons.push((BarPane::Log, log_label.as_str(), "查看执行过程与报错日志"));
             pane_buttons.push((
                 BarPane::Settings,
@@ -5007,7 +6626,7 @@ impl BarApp {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let stop_hint = if self.state.wake_word {
+                let stop_hint = if !uses_custom_llm && self.state.wake_word {
                     format!("连按两次 Esc 或“{}”停止", wake_cfg.primary_stop_phrase())
                 } else {
                     "连按两次 Esc 急停".to_owned()
@@ -5023,6 +6642,8 @@ impl BarApp {
         match self.state.pane {
             Some(BarPane::Context) => self.context_ui(ui, ctx),
             Some(BarPane::Planner) => self.planner_pane_ui(ui, ctx, now),
+            Some(BarPane::Skills) => self.skills_drawer_ui(ui, ctx),
+            Some(BarPane::History) => self.history_drawer_ui(ui, ctx),
             Some(BarPane::Log) => self.log_drawer_ui(ui, ctx, now),
             Some(BarPane::Settings) => self.settings_ui(ui, ctx, now),
             None => {}
@@ -5046,25 +6667,25 @@ impl BarApp {
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Session context")
+                        RichText::new("会话上下文")
                             .size(12.0)
                             .strong()
                             .color(p.text),
                     );
                     ui.label(
-                        RichText::new("Transient — not saved to config.toml")
+                        RichText::new("仅当前会话生效，不会写入 config.toml")
                             .size(11.0)
                             .color(p.muted),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (state_text, state_color) = if self.state.session_context_dirty() {
-                            ("Unapplied edits", p.amber)
+                            ("有未生效修改", p.amber)
                         } else if self.state.is_active() && self.state.has_session_context() {
-                            ("Active in session", p.accent)
+                            ("会话生效中", p.accent)
                         } else if self.state.has_session_context() {
-                            ("Ready for next connect", p.accent)
+                            ("下次连接时生效", p.accent)
                         } else {
-                            ("Empty", p.faint)
+                            ("空", p.faint)
                         };
                         ui.label(RichText::new(state_text).size(11.0).color(state_color));
                     });
@@ -5095,7 +6716,7 @@ impl BarApp {
                                 .desired_width(f32::INFINITY)
                                 .hint_text(
                                     RichText::new(
-                                        "Temporary task background, pasted notes, or guardrails for this session…",
+                                        "输入本次任务的临时背景说明、补充备注或安全限制…",
                                     )
                                     .color(p.faint),
                                 ),
@@ -5111,13 +6732,11 @@ impl BarApp {
                         ui,
                         &p,
                         &mut self.state.clear_context_on_disconnect,
-                        "Clear on disconnect",
+                        "断开时自动清空",
                         true,
                         false,
                     )
-                    .on_hover_text(
-                        "Automatically clear these transient notes when the active session disconnects",
-                    );
+                    .on_hover_text("当前会话结束后自动清空这些临时上下文备注");
                     if clear_toggle.clicked() {
                         clear_on_disconnect_changed = true;
                     }
@@ -5125,12 +6744,12 @@ impl BarApp {
                     let clear_btn = action_button(
                         ui,
                         &p,
-                        "Clear",
+                        "清空",
                         p.secondary_tint(),
                         !self.state.session_context.is_empty(),
                         ButtonSpec::CHIP,
                     )
-                    .on_hover_text("Clear transient session context");
+                    .on_hover_text("清空当前临时会话上下文");
                     if clear_btn.clicked() && self.state.clear_session_context() {
                         context_changed = true;
                     }
@@ -5140,14 +6759,12 @@ impl BarApp {
                             let inject_btn = action_button(
                                 ui,
                                 &p,
-                                "Inject update",
+                                "立即注入",
                                 p.primary_tint(),
                                 true,
                                 ButtonSpec::CHIP,
                             )
-                            .on_hover_text(
-                                "Apply these notes now. In planner mode they go to the parent.",
-                            );
+                            .on_hover_text("立即将修改注入当前运行中的会话");
                             if inject_btn.clicked() {
                                 inject_clicked = true;
                             }
@@ -5156,14 +6773,12 @@ impl BarApp {
                         let promote_btn = action_button(
                             ui,
                             &p,
-                            "Save to defaults",
+                            "保存为默认",
                             p.accent_tint(),
                             self.state.has_session_context(),
                             ButtonSpec::CHIP,
                         )
-                        .on_hover_text(
-                            "Append these transient notes to your persistent config.toml default context",
-                        );
+                        .on_hover_text("将当前临时备注追加保存到 config.toml 的默认上下文中");
                         if promote_btn.clicked() {
                             promote_clicked = true;
                         }
@@ -5207,7 +6822,7 @@ impl BarApp {
 
                 // Log drawer header bar
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Session log").size(11.5).color(p.muted));
+                    ui.label(RichText::new("运行日志").size(11.5).color(p.muted));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let clear_tint = if has_logs {
@@ -5217,19 +6832,19 @@ impl BarApp {
                         };
                         if button(
                             ui,
-                            "Clear log",
+                            "清空日志",
                             clear_tint,
                             Lead::None,
                             has_logs,
                             ButtonSpec::TINY,
                         )
-                        .on_hover_text("Clear all entries in the session log")
+                        .on_hover_text("清空当前会话中的所有运行日志")
                         .clicked()
                         {
                             clear_all = true;
                         }
                         let copied_all = copy_feedback == Some(LogCopyFeedback::All);
-                        let copy_all_label = if copied_all { "Copied all" } else { "Copy all" };
+                        let copy_all_label = if copied_all { "已复制全部" } else { "复制全部" };
                         let copy_all_tint = if copied_all {
                             p.ok_tint()
                         } else if has_logs {
@@ -5245,7 +6860,7 @@ impl BarApp {
                             has_logs,
                             ButtonSpec::TINY,
                         )
-                        .on_hover_text("Copy all log entries to clipboard")
+                        .on_hover_text("复制全部运行日志到剪贴板")
                         .clicked()
                         {
                             copy_all = true;
@@ -5266,7 +6881,7 @@ impl BarApp {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         if self.state.logs.is_empty() {
                             ui.label(
-                                RichText::new("No Skydive replies or events yet.")
+                                RichText::new("暂无运行日志，输入指令并点击开始即可运行。")
                                     .size(12.0)
                                     .color(p.muted),
                             );
@@ -5281,7 +6896,7 @@ impl BarApp {
                             };
                             let is_copied = copy_feedback == Some(LogCopyFeedback::Entry(idx));
                             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                                let btn_label = if is_copied { "Copied" } else { "Copy" };
+                                let btn_label = if is_copied { "已复制" } else { "复制" };
                                 let btn_tint = if is_copied {
                                     p.ok_tint()
                                 } else {
@@ -5295,7 +6910,7 @@ impl BarApp {
                                     true,
                                     ButtonSpec::TINY,
                                 )
-                                .on_hover_text("Copy this log entry")
+                                .on_hover_text("复制此条日志")
                                 .clicked()
                                 {
                                     copy_entry = Some(idx);
@@ -5451,6 +7066,35 @@ impl BarApp {
                     }
                 }
 
+                if self.state.enterprise_policy.is_active() {
+                    let summary_lines = self.state.enterprise_policy.summary_lines();
+                    Frame::new()
+                        .fill(p.warn_bg)
+                        .stroke(Stroke::new(1.5, p.amber))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(9, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.label(
+                                RichText::new("组织安全策略已生效（管理员只读锁定）")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(p.amber),
+                            );
+                            for line in summary_lines {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("• {line}"))
+                                            .size(11.0)
+                                            .color(p.text),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                }
+
                 let (sep, _) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
                 ui.painter().rect_filled(sep, 0.0, p.border);
@@ -5565,12 +7209,36 @@ impl BarApp {
     ) {
         let mut jump_to_account = false;
         let mut jump_to_audio = false;
-        let s = &mut self.state.settings;
 
         // First-launch 3-step onboarding card (auto-hides once ready).
-        if !s.llm.is_skydive() && !s.llm.is_ready() {
-            Self::onboarding_card_ui(ui, p, false);
+        if !self.state.settings.llm.is_skydive()
+            && !self.state.settings.llm.is_ready()
+            && let Some(action) = Self::onboarding_card_ui(ui, p, true)
+        {
+            match action {
+                OnboardingAction::OpenModelSettings => {}
+                OnboardingAction::UseLocalOllama => {
+                    self.state.settings.llm.apply_preset("ollama");
+                    self.state.settings.llm_test_state = LlmTestState::Idle;
+                    *save_immediate = true;
+                    self.state.status_line =
+                        "已切换至本地免费 Ollama（免 API Key），请确保本机 Ollama 服务已启动"
+                            .into();
+                    self.state.status_tone = Tone::Info;
+                }
+                OnboardingAction::TryOverlayDemo => {
+                    self.state.overlay = true;
+                    self.dispatch(BarAction::TestOverlay { overlay: true });
+                    self.state.status_line =
+                        "已开启透明画布 Demo 预览（零 Key），点击「清空画布」可清除".into();
+                    self.state.status_tone = Tone::Info;
+                }
+            }
         }
+
+        let locked_mode = self.state.enterprise_policy.force_agent_mode;
+        let force_confirm = self.state.enterprise_policy.force_confirm_dangerous;
+        let s = &mut self.state.settings;
 
         // 1. Provider presets
         ui.label(
@@ -5588,7 +7256,7 @@ impl BarApp {
                 };
                 if button(ui, preset.label, tint, Lead::None, true, ButtonSpec::CHIP)
                     .on_hover_text(if preset.base_url.is_empty() {
-                        "OpenAI Skydive 实时 WebRTC 协议（需登录 ChatGPT）".to_owned()
+                        "实时 WebRTC 协议（需登录 ChatGPT）".to_owned()
                     } else {
                         format!(
                             "{} · 默认模型: {} · 协议: {}",
@@ -5600,6 +7268,12 @@ impl BarApp {
                     .clicked()
                 {
                     s.llm.apply_preset(preset.id);
+                    if let Some(mode) = locked_mode {
+                        s.llm.agent_mode = mode;
+                    }
+                    if force_confirm {
+                        s.llm.confirm_dangerous = true;
+                    }
                     s.llm_test_state = LlmTestState::Idle;
                     *save_immediate = true;
                 }
@@ -5641,14 +7315,14 @@ impl BarApp {
                     ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new(
-                            "OpenAI Skydive 使用 WebRTC 实时流，需要 ChatGPT 登录账号并配合 freefall-rtc.exe。点击上方任意其他预设即可免登录使用自定义视觉大模型。",
+                            "WebRTC 实时流模式需要 ChatGPT 登录账号并启用可选的 WebRTC 组件。点击上方任意其他预设即可免登录使用自定义视觉大模型。",
                         )
                         .size(12.0)
                         .color(p.muted),
                     );
                     if button(
                         ui,
-                        "前往 Account 标签页登录 ChatGPT",
+                        "前往「账号」标签页登录 ChatGPT",
                         p.secondary_tint(),
                         Lead::None,
                         true,
@@ -5863,8 +7537,12 @@ impl BarApp {
         });
 
         // 6. Control Mode (Drive / Guide / Dry-run)
+        if let Some(locked) = locked_mode {
+            s.llm.agent_mode = locked;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("控制模式").size(12.0).color(p.muted));
+            let mode_unlocked = locked_mode.is_none();
             for (mode, hint) in [
                 (
                     AgentMode::Drive,
@@ -5879,20 +7557,103 @@ impl BarApp {
                     "演练预览：将拟执行操控动作转为橙色屏幕标注预览，不真实操作电脑",
                 ),
             ] {
-                let tint = if s.llm.agent_mode == mode {
+                let selected = s.llm.agent_mode == mode;
+                let tint = if selected {
                     p.accent_tint()
-                } else {
+                } else if mode_unlocked {
                     p.off_tint()
+                } else {
+                    p.disabled(p.off_tint())
                 };
-                if button(ui, mode.label(), tint, Lead::None, true, ButtonSpec::CHIP)
-                    .on_hover_text(hint)
-                    .clicked()
+                let hover = if let Some(locked) = locked_mode {
+                    format!(
+                        "组织安全策略已将控制模式只读锁定为 {}，无法更改",
+                        locked.label()
+                    )
+                } else {
+                    hint.to_owned()
+                };
+                if button(
+                    ui,
+                    mode.label(),
+                    tint,
+                    Lead::None,
+                    mode_unlocked,
+                    ButtonSpec::CHIP,
+                )
+                .on_hover_text(hover)
+                .clicked()
                     && s.llm.agent_mode != mode
                 {
                     s.llm.agent_mode = mode;
                     *save_immediate = true;
                 }
             }
+            if let Some(locked) = locked_mode {
+                ui.label(
+                    RichText::new(format!("已由组织策略锁定为 {}", locked.short_label()))
+                        .size(11.0)
+                        .color(p.amber),
+                );
+            }
+        });
+
+        // 6.5 Reasoning Effort & Service Tier (multi-LLM tuning with automatic HTTP 400 fallback)
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("推理强度").size(12.0).color(p.muted));
+            let current_effort = s.llm.reasoning_effort.trim().to_owned();
+            for &effort in LLM_REASONING_EFFORTS {
+                let (label, hint) = llm_reasoning_effort_meta(effort);
+                let selected = current_effort.eq_ignore_ascii_case(effort);
+                let tint = if selected {
+                    p.accent_tint()
+                } else {
+                    p.off_tint()
+                };
+                if button(ui, label, tint, Lead::None, true, ButtonSpec::CHIP)
+                    .on_hover_text(hint)
+                    .clicked()
+                    && !selected
+                {
+                    s.llm.reasoning_effort = effort.to_owned();
+                    s.llm_test_state = LlmTestState::Idle;
+                    *save_immediate = true;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("加速通道").size(12.0).color(p.muted));
+            let current_tier = s.llm.service_tier.trim().to_owned();
+            for &tier in LLM_SERVICE_TIERS {
+                let (label, hint) = llm_service_tier_meta(tier);
+                let selected = match tier {
+                    "" => current_tier.is_empty() || current_tier.eq_ignore_ascii_case("default"),
+                    "fast" => {
+                        current_tier.eq_ignore_ascii_case("fast")
+                            || current_tier.eq_ignore_ascii_case("priority")
+                    }
+                    other => current_tier.eq_ignore_ascii_case(other),
+                };
+                let tint = if selected {
+                    p.accent_tint()
+                } else {
+                    p.off_tint()
+                };
+                if button(ui, label, tint, Lead::None, true, ButtonSpec::CHIP)
+                    .on_hover_text(hint)
+                    .clicked()
+                    && !selected
+                {
+                    s.llm.service_tier = tier.to_owned();
+                    s.llm_test_state = LlmTestState::Idle;
+                    *save_immediate = true;
+                }
+            }
+            ui.label(
+                RichText::new("不支持的网关会自动降级，无需担心报错")
+                    .size(11.0)
+                    .color(p.faint),
+            );
         });
 
         // 7. Split-architecture switches: Instant + UIA #N + Dangerous Confirmation
@@ -5925,15 +7686,28 @@ impl BarApp {
             {
                 *save_immediate = true;
             }
+            if force_confirm {
+                s.llm.confirm_dangerous = true;
+            }
+            let confirm_label = if force_confirm {
+                "危险操作弹窗确认（策略强制）"
+            } else {
+                "危险操作弹窗确认"
+            };
+            let confirm_hover = if force_confirm {
+                "组织安全策略已强制开启高危操作人工确认，无法关闭"
+            } else {
+                "检测到高危命令（删除、关机、格式化、支付等）前弹出确认条"
+            };
             if toggle_chip(
                 ui,
                 p,
                 &mut s.llm.confirm_dangerous,
-                "危险操作弹窗确认",
-                true,
+                confirm_label,
+                !force_confirm,
                 false,
             )
-            .on_hover_text("检测到高危命令（删除、关机、格式化、支付等）前弹出确认条")
+            .on_hover_text(confirm_hover)
             .clicked()
             {
                 *save_immediate = true;
@@ -6162,7 +7936,11 @@ impl BarApp {
             .on_hover_text("开启后不限制最大步数，直到模型判定任务/对局结束（done=true 或 finish_task）")
             .clicked()
             {
-                s.llm.max_steps = if unlimited_steps { 0 } else { 50 };
+                s.llm.max_steps = if unlimited_steps {
+                    0
+                } else {
+                    LlmConfig::default().max_steps
+                };
                 *save_immediate = true;
             }
             if !unlimited_steps {
@@ -6293,12 +8071,13 @@ impl BarApp {
     ) {
         let typewriter_supported = self.state.typewriter_supported();
         let is_windows_mode = self.state.base_opts.mode == Mode::Windows;
+        let is_ios_mode = self.state.base_opts.mode == Mode::Ios;
         let windows_monitors = self.state.windows_monitors.clone();
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("控制条").size(12.0).color(p.muted));
             if let Some(on_top) = &mut self.keep_on_top
                 && toggle_chip(ui, p, on_top, "始终置顶", true, false)
-                    .on_hover_text("让悬浮控制条始终浮在其他窗口上方")
+                    .on_hover_text("让悬浮控制条始终浮在其他窗口上方（持久化到 config.toml）")
                     .clicked()
             {
                 let level = if *on_top {
@@ -6308,6 +8087,39 @@ impl BarApp {
                 };
                 ui.ctx()
                     .send_viewport_cmd(ViewportCommand::WindowLevel(level));
+                self.state.settings.keep_on_top = *on_top;
+                *save_immediate = true;
+            }
+            #[cfg(windows)]
+            {
+                let mut startup = self.state.settings.launch_at_startup;
+                if toggle_chip(ui, p, &mut startup, "开机自动启动", true, false)
+                    .on_hover_text(
+                        "登录 Windows 时自动启动 Landdive（写入当前用户 HKCU\\...\\Run\\Landdive）",
+                    )
+                    .clicked()
+                {
+                    match sync_windows_startup_registry(startup) {
+                        Ok(()) => {
+                            self.state.settings.launch_at_startup = startup;
+                            self.state.settings.startup_sync_error = None;
+                            *save_immediate = true;
+                            self.state.status_line = if startup {
+                                "已开启开机自动启动".into()
+                            } else {
+                                "已关闭开机自动启动".into()
+                            };
+                            self.state.status_tone = Tone::Info;
+                        }
+                        Err(err) => {
+                            let msg = format!("开机自启设置失败（已保留原状态）：{err:#}");
+                            self.state.settings.startup_sync_error = Some(msg.clone());
+                            self.state.status_line = msg.clone();
+                            self.state.status_tone = Tone::Warning;
+                            self.state.push_log(LogKind::Warning, msg);
+                        }
+                    }
+                }
             }
             let can_save = !self.state.is_active();
             let save_tint = if can_save {
@@ -6315,10 +8127,14 @@ impl BarApp {
             } else {
                 p.disabled(p.off_tint())
             };
-            let save_hint = if can_save {
-                "记住当前屏幕选择、唤醒词与透明画布开关作为默认项"
-            } else {
+            let save_hint = if !can_save {
                 "请先停止当前会话再保存默认布局"
+            } else if self.state.uses_custom_llm() {
+                "记住当前屏幕选择与透明画布开关作为默认项"
+            } else if self.state.base_opts.transport() == Transport::Chrome {
+                "记住当前屏幕选择与透明画布开关（保留已保存的麦克风与唤醒词默认设置）"
+            } else {
+                "记住当前屏幕选择、唤醒词与透明画布开关作为默认项"
             };
             if button(
                 ui,
@@ -6335,10 +8151,13 @@ impl BarApp {
                 self.apply_saved_config(ui.ctx(), &cfg);
             }
         });
+        if let Some(err) = &self.state.settings.startup_sync_error {
+            ui.label(RichText::new(err).size(11.5).color(p.red_text));
+        }
         let s = &mut self.state.settings;
 
         // Theme + Reasoning effort
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("界面主题").size(12.0).color(p.muted));
             for (theme, label) in [(BarTheme::Light, "浅色"), (BarTheme::Dark, "深色")] {
                 let tint = if s.bar_theme == theme {
@@ -6427,6 +8246,25 @@ impl BarApp {
             {
                 *save_immediate = true;
             }
+            if toggle_chip(ui, p, &mut s.auto_update, "自动检查更新", true, false)
+                .on_hover_text("自动检查 GitHub Releases 是否有 Landdive 新版本")
+                .clicked()
+            {
+                *save_immediate = true;
+            }
+            if toggle_chip(
+                ui,
+                p,
+                &mut s.global_hotkey,
+                "全局呼出快捷键 (Alt+Shift+Space)",
+                true,
+                false,
+            )
+            .on_hover_text("在任意应用下按 Alt+Shift+Space 立即显示并聚焦 Landdive 控制栏（若被占用自动降级）")
+            .clicked()
+            {
+                *save_immediate = true;
+            }
             if cfg!(target_os = "linux")
                 && toggle_chip(
                     ui,
@@ -6442,6 +8280,97 @@ impl BarApp {
                 *save_immediate = true;
             }
         });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("桌面标注自动淡出").size(12.0).color(p.muted));
+            for (secs, label) in [
+                (0u32, "常驻 (0s)"),
+                (5, "5 秒"),
+                (10, "10 秒"),
+                (30, "30 秒"),
+            ] {
+                let tint = if s.ink_ttl_secs == secs {
+                    p.accent_tint()
+                } else {
+                    p.off_tint()
+                };
+                if button(ui, label, tint, Lead::None, true, ButtonSpec::CHIP)
+                    .on_hover_text(
+                        "透明画布标注在无新绘制后自动淡出清空的等待时长（0 表示常驻直到手动清空）",
+                    )
+                    .clicked()
+                    && s.ink_ttl_secs != secs
+                {
+                    s.ink_ttl_secs = secs;
+                    *save_immediate = true;
+                }
+            }
+        });
+
+        // Cross-session task memory toggle + stats + reset
+        let memory_stats = s.cached_task_memory_stats(Instant::now());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("跨会话任务记忆").size(12.0).color(p.muted));
+            if toggle_chip(
+                ui,
+                p,
+                &mut s.task_memory,
+                "启用跨会话任务记忆（脱敏存盘，保留 30 天）",
+                true,
+                false,
+            )
+            .on_hover_text(
+                "按任务相关性自动召回过往脱敏经验注入提示词（自动跳过密码管理器与敏感暂停，默认关闭）",
+            )
+            .clicked()
+            {
+                *save_immediate = true;
+            }
+            ui.label(
+                RichText::new(format!(
+                    "已存 {} 条 · {}",
+                    memory_stats.entry_count,
+                    format_memory_bytes(memory_stats.bytes)
+                ))
+                .size(11.5)
+                .color(p.muted),
+            );
+            if button(
+                ui,
+                "清空记忆",
+                p.off_tint(),
+                Lead::None,
+                true,
+                ButtonSpec::CHIP,
+            )
+            .on_hover_text("永久删除本地 task_memory.jsonl 中的全部跨会话任务记忆")
+            .clicked()
+            {
+                match task_memory::reset_memory() {
+                    Ok(true) => {
+                        s.task_memory_feedback =
+                            Some(("已清空全部跨会话任务记忆".to_owned(), false));
+                        s.task_memory_stats_cache = None;
+                    }
+                    Ok(false) => {
+                        s.task_memory_feedback =
+                            Some(("当前没有已存储的任务记忆".to_owned(), false));
+                        s.task_memory_stats_cache = None;
+                    }
+                    Err(err) => {
+                        s.task_memory_feedback =
+                            Some((format!("清空任务记忆失败：{err:#}"), true));
+                    }
+                }
+            }
+        });
+        if let Some((msg, is_error)) = &s.task_memory_feedback {
+            ui.label(
+                RichText::new(msg)
+                    .size(11.5)
+                    .color(if *is_error { p.red_text } else { p.ok }),
+            );
+        }
 
         if typewriter_supported {
             ui.horizontal_wrapped(|ui| {
@@ -6461,6 +8390,57 @@ impl BarApp {
                     ("Show reply text one character at a time.", p.muted)
                 };
                 ui.label(RichText::new(hint).size(11.5).color(color));
+            });
+        }
+
+        if is_ios_mode {
+            ui.label(
+                RichText::new("iPhone / iOS (WebDriverAgent)")
+                    .size(12.5)
+                    .strong()
+                    .color(p.text),
+            );
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("WDA 地址").size(12.0).color(p.muted));
+                *mark_debounced |= ui
+                    .add(
+                        TextEdit::singleline(&mut s.ios_wda_url)
+                            .desired_width(220.0)
+                            .hint_text("http://127.0.0.1:8100"),
+                    )
+                    .on_hover_text(
+                        "WebDriverAgent HTTP 地址，留空则默认使用 http://127.0.0.1:8100",
+                    )
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("iOS 显示方式").size(12.0).color(p.muted));
+                for (view, label, hint) in [
+                    (
+                        IosView::Window,
+                        "实时镜像窗口",
+                        "在本机实时镜像窗口中叠加绘制标注并显示回复",
+                    ),
+                    (
+                        IosView::Text,
+                        "仅文字回复",
+                        "仅在控制条与日志中显示文字回复，不开启镜像窗口与画布",
+                    ),
+                ] {
+                    let tint = if s.ios_view == view {
+                        p.accent_tint()
+                    } else {
+                        p.off_tint()
+                    };
+                    if button(ui, label, tint, Lead::None, true, ButtonSpec::CHIP)
+                        .on_hover_text(hint)
+                        .clicked()
+                        && s.ios_view != view
+                    {
+                        s.ios_view = view;
+                        *save_immediate = true;
+                    }
+                }
             });
         }
 
@@ -6667,9 +8647,271 @@ impl BarApp {
         if ctx_resp.lost_focus() && s.dirty_since.is_some() {
             *save_immediate = true;
         }
+
+        // Updates row
+        let update_state = self.state.update.clone();
+        let session_active = self.state.is_active();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("版本更新 (v{CURRENT_VERSION})"))
+                    .size(12.0)
+                    .color(p.muted),
+            );
+            let checking = matches!(update_state, UpdateUiState::Checking { .. });
+            let busy = update_state.is_busy();
+            let check_tint = if busy {
+                p.disabled(p.off_tint())
+            } else {
+                p.off_tint()
+            };
+            if button(
+                ui,
+                if checking { "检查中…" } else { "检查更新" },
+                check_tint,
+                Lead::None,
+                !busy,
+                ButtonSpec::CHIP,
+            )
+            .on_hover_text("检查 GitHub Releases 是否有 Landdive 新版本")
+            .clicked()
+                && let Some(action) = self.state.request_update_check(true)
+            {
+                self.dispatch(action);
+            }
+            match &update_state {
+                UpdateUiState::UpToDate { version } => {
+                    ui.label(
+                        RichText::new(format!("已是最新版本 (v{version})"))
+                            .size(11.5)
+                            .color(p.accent),
+                    );
+                }
+                UpdateUiState::Available {
+                    release,
+                    install_kind,
+                    ..
+                } => {
+                    if install_kind.can_self_update() && release.has_verifiable_asset() {
+                        let enabled = !session_active;
+                        let tint = if enabled {
+                            p.primary_tint()
+                        } else {
+                            p.disabled(p.primary_tint())
+                        };
+                        if action_button(
+                            ui,
+                            p,
+                            update_install_action_label(install_kind),
+                            tint,
+                            enabled,
+                            ButtonSpec::CHIP,
+                        )
+                        .on_hover_text(if enabled {
+                            "下载安装包、校验 SHA-256 并安装此更新"
+                        } else {
+                            "请先停止当前任务后再更新"
+                        })
+                        .clicked()
+                            && let Some(action) = self.state.start_update_install()
+                        {
+                            self.dispatch(action);
+                        }
+                    }
+                    ui.label(
+                        RichText::new(format!("发现新版本 {}", release.tag))
+                            .size(11.5)
+                            .color(p.accent),
+                    );
+                }
+                UpdateUiState::Downloading {
+                    release,
+                    downloaded,
+                    total,
+                    ..
+                } => {
+                    let msg = if let Some(total) = total.filter(|t| *t > 0) {
+                        let pct = downloaded.saturating_mul(100) / total;
+                        format!("正在下载 {} ({pct}%)…", release.tag)
+                    } else {
+                        format!("正在下载 {}…", release.tag)
+                    };
+                    ui.label(RichText::new(msg).size(11.5).color(p.muted));
+                }
+                UpdateUiState::Verifying { release, .. } => {
+                    ui.label(
+                        RichText::new(format!("正在校验 {}…", release.tag))
+                            .size(11.5)
+                            .color(p.muted),
+                    );
+                }
+                UpdateUiState::Installing { tag } => {
+                    ui.label(
+                        RichText::new(format!("正在安装 {tag}…"))
+                            .size(11.5)
+                            .color(p.muted),
+                    );
+                }
+                UpdateUiState::Error { message, .. } => {
+                    ui.label(RichText::new(message).size(11.5).color(p.red_text));
+                }
+                UpdateUiState::Idle | UpdateUiState::Checking { .. } => {}
+            }
+        });
+
+        // Open-Core License card (Free / Pro)
+        let s = &mut self.state.settings;
+        let license_status = evaluate_license(Some(&s.license_key));
+        let (tier_badge, badge_tint) = if !license_status.valid {
+            ("授权无效 · Free".to_owned(), p.warning_tint())
+        } else if license_status.tier == LicenseTier::Free {
+            ("Free 免费版".to_owned(), p.off_tint())
+        } else {
+            (format!("{} 授权版", license_status.tier.label()), p.ok_tint())
+        };
+        Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("版本与授权 (Free / Pro)")
+                            .size(12.0)
+                            .strong()
+                            .color(p.text),
+                    );
+                    Frame::new()
+                        .fill(badge_tint.fill)
+                        .stroke(Stroke::new(1.0, badge_tint.stroke))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(6, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(&tier_badge)
+                                    .size(10.5)
+                                    .strong()
+                                    .color(badge_tint.text),
+                            );
+                        });
+                });
+                let msg_color = if !license_status.valid {
+                    p.amber
+                } else if license_status.tier == LicenseTier::Free {
+                    p.muted
+                } else {
+                    p.ok
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&license_status.message)
+                            .size(11.5)
+                            .color(msg_color),
+                    )
+                    .wrap(),
+                );
+                let ent = license_status.entitlements;
+                let mut entitlement_items = vec![
+                    "核心引擎 (BYOK): ✓",
+                    if ent.cloud_routing {
+                        "云端路由: ✓"
+                    } else {
+                        "云端路由: Pro"
+                    },
+                    if ent.visual_skills {
+                        "视觉技能: ✓"
+                    } else {
+                        "视觉技能: Pro"
+                    },
+                    if ent.unlimited_history {
+                        "无限历史: ✓"
+                    } else {
+                        "无限历史: Pro"
+                    },
+                ];
+                if ent.enterprise_policy {
+                    entitlement_items.push("企业策略: ✓");
+                }
+                ui.label(
+                    RichText::new(entitlement_items.join("  ·  "))
+                        .size(11.0)
+                        .color(p.muted),
+                );
+                ui.horizontal(|ui| {
+                    let has_key = !s.license_key.trim().is_empty();
+                    let reserved_w = if has_key { 212.0 } else { 162.0 };
+                    let field_w = (ui.available_width() - reserved_w).max(120.0);
+                    let resp = ui.add_sized(
+                        Vec2::new(field_w, 24.0),
+                        TextEdit::singleline(&mut s.license_key)
+                            .password(!s.show_license_key)
+                            .font(FontId::monospace(11.5))
+                            .hint_text(
+                                RichText::new(format!(
+                                    "粘贴离线授权码 {LICENSE_PREFIX}.<payload>.<sig>（留空为 Free 版）"
+                                ))
+                                .color(p.faint),
+                            ),
+                    );
+                    if resp.changed() {
+                        *mark_debounced = true;
+                    }
+                    if resp.lost_focus() && s.dirty_since.is_some() {
+                        *save_immediate = true;
+                    }
+                    if button(
+                        ui,
+                        if s.show_license_key { "隐藏" } else { "显示" },
+                        p.ghost_tint(),
+                        Lead::None,
+                        true,
+                        ButtonSpec::CHIP,
+                    )
+                    .clicked()
+                    {
+                        s.show_license_key = !s.show_license_key;
+                    }
+                    if button(ui, "粘贴", p.off_tint(), Lead::None, true, ButtonSpec::CHIP)
+                        .on_hover_text("从剪贴板粘贴离线 License Key")
+                        .clicked()
+                        && let Some(clip) = read_clipboard_text()
+                    {
+                        s.license_key = clip.trim().to_owned();
+                        *save_immediate = true;
+                    }
+                    if action_button(
+                        ui,
+                        p,
+                        "保存",
+                        p.primary_tint(),
+                        true,
+                        ButtonSpec::CHIP,
+                    )
+                    .on_hover_text("验证并保存授权码到 config.toml")
+                    .clicked()
+                    {
+                        s.license_key = s.license_key.trim().to_owned();
+                        *save_immediate = true;
+                    }
+                    if has_key
+                        && button(ui, "清除", p.ghost_tint(), Lead::None, true, ButtonSpec::CHIP)
+                            .on_hover_text("清除已保存的授权码并切回 Free 免费版")
+                            .clicked()
+                    {
+                        s.license_key.clear();
+                        *save_immediate = true;
+                    }
+                });
+            });
     }
 
     fn settings_account_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        self.account_selector(ui, p);
+        if self.state.account_editor.editing() {
+            return;
+        }
         let in_progress = self.state.sign_in.is_in_progress();
         let status = self.state.auth_status.clone();
 
@@ -6722,14 +8964,14 @@ impl BarApp {
                     }
                     AuthStatus::SignedOut { reason } => {
                         ui.label(
-                            RichText::new("Not signed in")
+                            RichText::new("未登录")
                                 .size(13.0)
                                 .strong()
                                 .color(p.amber),
                         );
                         ui.label(
                             RichText::new(
-                                "Sign in with your ChatGPT account to connect to Skydive directly from Freefall.",
+                                "使用 ChatGPT 账号登录以在 Landdive 中连接实时 WebRTC 会话。",
                             )
                             .size(11.5)
                             .color(p.muted),
@@ -6740,7 +8982,7 @@ impl BarApp {
                     }
                     AuthStatus::Unknown => {
                         ui.label(
-                            RichText::new("Checking saved credentials…")
+                            RichText::new("正在检查已保存的凭据…")
                                 .size(12.0)
                                 .color(p.muted),
                         );
@@ -6793,9 +9035,9 @@ impl BarApp {
                 AuthStatus::SignedIn(summary) => {
                     if summary.source != AuthSource::Env {
                         let primary_label = if summary.can_sign_out {
-                            "Switch account"
+                            "重新登录"
                         } else {
-                            "Sign in with Freefall"
+                            "使用 Landdive 登录"
                         };
                         let tint = if summary.expired {
                             p.primary_tint()
@@ -6825,13 +9067,13 @@ impl BarApp {
                     if summary.can_sign_out
                         && button(
                             ui,
-                            "Sign out",
+                            "退出登录",
                             p.ghost_tint(),
                             Lead::None,
                             true,
                             ButtonSpec::CHIP,
                         )
-                        .on_hover_text("Remove Freefall's stored sign-in tokens")
+                        .on_hover_text("清除 Landdive 保存的登录令牌")
                         .clicked()
                     {
                         let action = self.state.sign_out();
@@ -6869,14 +9111,12 @@ impl BarApp {
 
         let note = match &status {
             AuthStatus::SignedIn(summary) if summary.source == AuthSource::Env => {
-                "FREEFALL_ACCESS_TOKEN is set in this environment and takes precedence over stored sign-ins."
+                "检测到已设置 LANDDIVE_ACCESS_TOKEN 环境变量，当前默认账号将优先使用该令牌。"
             }
             AuthStatus::SignedIn(summary) if !summary.can_sign_out => {
-                "Using existing Codex credentials. Signing in or out in Freefall never modifies Codex CLI files."
+                "当前复用本机已有凭据，在 Landdive 中登录或退出不会修改其他 CLI 的配置文件。"
             }
-            _ => {
-                "Tokens are stored privately for your user account and never shared with media workers or traces."
-            }
+            _ => "令牌仅私密保存在当前用户账户下，不会写入轨迹文件或共享给外部工作进程。",
         };
         ui.label(RichText::new(note).size(11.0).color(p.muted));
     }
@@ -6890,9 +9130,11 @@ impl BarApp {
         refresh_audio: &mut bool,
         trigger_preview_speak: &mut bool,
     ) {
+        let chrome_transport = self.state.base_opts.transport() == Transport::Chrome;
         let s = &mut self.state.settings;
         let audio_devices = &self.state.audio_devices;
         let loading_devices = self.state.audio_devices_loading;
+        let native_audio = !chrome_transport;
 
         // 1. Free Speech-to-Text (Voice Input -> Auto-send to LLM)
         Frame::new()
@@ -7158,24 +9400,52 @@ impl BarApp {
             });
 
         // 3. General Audio Defaults & Device Picker
+        if chrome_transport {
+            ui.label(
+                RichText::new(
+                    "Chromium 传输模式仅支持文字：麦克风、系统音频与远程 WebRTC 音频播放不可用。",
+                )
+                .size(11.5)
+                .color(p.amber),
+            );
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("音频默认项").size(12.0).color(p.muted));
-            if toggle_chip(ui, p, &mut s.mic, "麦克风", true, false)
-                .on_hover_text("连接时默认开启麦克风")
+            let mic_hint = if native_audio {
+                "连接时默认开启麦克风"
+            } else {
+                "Chromium 传输模式不可用 (--transport chrome)"
+            };
+            if toggle_chip(ui, p, &mut s.mic, "麦克风", native_audio, false)
+                .on_hover_text(mic_hint)
                 .clicked()
+                && native_audio
             {
                 *save_immediate = true;
             }
-            if cfg!(any(target_os = "linux", windows))
-                && toggle_chip(ui, p, &mut s.system_audio, "系统音频", true, false)
-                    .on_hover_text("连接或唤醒时默认共享桌面播放音频")
+            if cfg!(any(target_os = "linux", windows)) {
+                let sys_hint = if native_audio {
+                    "连接或唤醒时默认共享桌面播放音频"
+                } else {
+                    "Chromium 传输模式不可用 (--transport chrome)"
+                };
+                if toggle_chip(ui, p, &mut s.system_audio, "系统音频", native_audio, false)
+                    .on_hover_text(sys_hint)
                     .clicked()
-            {
-                *save_immediate = true;
+                    && native_audio
+                {
+                    *save_immediate = true;
+                }
             }
-            if toggle_chip(ui, p, &mut s.play_audio, "播放远程音频", true, false)
-                .on_hover_text("通过所选扬声器播放 WebRTC 音频（Skydive 模式）")
+            let play_hint = if native_audio {
+                "通过所选扬声器播放实时 WebRTC 音频"
+            } else {
+                "Chromium 传输模式不可用 (--transport chrome)"
+            };
+            if toggle_chip(ui, p, &mut s.play_audio, "播放远程音频", native_audio, false)
+                .on_hover_text(play_hint)
                 .clicked()
+                && native_audio
             {
                 *save_immediate = true;
             }
@@ -7206,15 +9476,20 @@ impl BarApp {
         });
 
         let combo_width = (ui.available_width() - 96.0).max(200.0);
-        if audio_device_picker(
-            ui,
-            p,
-            "麦克风",
-            "settings_mic_device",
-            combo_width,
-            &mut s.mic_device,
-            &audio_devices.inputs,
-        ) {
+        let mic_changed = ui
+            .add_enabled_ui(native_audio, |ui| {
+                audio_device_picker(
+                    ui,
+                    p,
+                    "麦克风",
+                    "settings_mic_device",
+                    combo_width,
+                    &mut s.mic_device,
+                    &audio_devices.inputs,
+                )
+            })
+            .inner;
+        if native_audio && mic_changed {
             *save_immediate = true;
         }
         if audio_device_picker(
@@ -7241,7 +9516,7 @@ impl BarApp {
 
         #[cfg(not(windows))]
         {
-            if (s.mic || s.system_audio || s.play_audio || s.speak_labels)
+            if ((native_audio && (s.mic || s.system_audio || s.play_audio)) || s.speak_labels)
                 && crate::options::executable("pacat").is_none()
             {
                 ui.label(
@@ -7271,95 +9546,128 @@ impl BarApp {
         save_immediate: &mut bool,
         mark_debounced: &mut bool,
     ) {
+        let native_audio = self.state.base_opts.transport() == Transport::Rust;
         let s = &mut self.state.settings;
-        ui.horizontal(|ui| {
-            if toggle_chip(
-                ui,
-                p,
-                &mut s.wake_enabled,
-                "Enabled by default",
-                true,
-                false,
-            )
-            .on_hover_text("Start the offline wake-word listener automatically")
-            .clicked()
-            {
-                *save_immediate = true;
-            }
-            if toggle_chip(ui, p, &mut s.wake_chimes, "Audio chimes", true, false)
-                .on_hover_text("Play local chimes when wake/stop phrases trigger")
+        if !native_audio {
+            ui.label(
+                RichText::new(
+                    "Wake-word listening is unavailable with Chromium transport (--transport chrome). Omit --transport chrome to use offline wake-word listening.",
+                )
+                .size(11.5)
+                .color(p.amber),
+            );
+        }
+        ui.add_enabled_ui(native_audio, |ui| {
+            ui.horizontal(|ui| {
+                let enable_hint = if native_audio {
+                    "Start the offline wake-word listener automatically"
+                } else {
+                    "Unavailable with Chromium transport (--transport chrome)"
+                };
+                if toggle_chip(
+                    ui,
+                    p,
+                    &mut s.wake_enabled,
+                    "Enabled by default",
+                    native_audio,
+                    false,
+                )
+                .on_hover_text(enable_hint)
                 .clicked()
-            {
-                *save_immediate = true;
-            }
-            ui.add_space(8.0);
-            ui.label(RichText::new("Threshold").size(12.0).color(p.muted));
-            let thr_resp = ui.add(
-                egui::Slider::new(&mut s.wake_threshold, 0.05..=0.95)
-                    .step_by(0.01)
-                    .clamping(egui::SliderClamping::Edits),
-            );
-            if thr_resp.drag_stopped() || (thr_resp.changed() && !thr_resp.dragged()) {
-                *save_immediate = true;
-            } else if thr_resp.changed() {
-                *mark_debounced = true;
-            }
-        });
+                    && native_audio
+                {
+                    *save_immediate = true;
+                }
+                let chimes_hint = if native_audio {
+                    "Play local chimes when wake/stop phrases trigger"
+                } else {
+                    "Unavailable with Chromium transport (--transport chrome)"
+                };
+                if toggle_chip(
+                    ui,
+                    p,
+                    &mut s.wake_chimes,
+                    "Audio chimes",
+                    native_audio,
+                    false,
+                )
+                .on_hover_text(chimes_hint)
+                .clicked()
+                    && native_audio
+                {
+                    *save_immediate = true;
+                }
+                ui.add_space(8.0);
+                ui.label(RichText::new("Threshold").size(12.0).color(p.muted));
+                let thr_resp = ui.add(
+                    egui::Slider::new(&mut s.wake_threshold, 0.05..=0.95)
+                        .step_by(0.01)
+                        .clamping(egui::SliderClamping::Edits),
+                );
+                if native_audio
+                    && (thr_resp.drag_stopped() || (thr_resp.changed() && !thr_resp.dragged()))
+                {
+                    *save_immediate = true;
+                } else if native_audio && thr_resp.changed() {
+                    *mark_debounced = true;
+                }
+            });
 
-        ui.columns(2, |cols| {
-            cols[0].label(
-                RichText::new("Start phrases (one per line)")
-                    .size(11.5)
-                    .color(p.muted),
-            );
-            let start_resp = cols[0].add(
-                TextEdit::multiline(&mut s.wake_start_text)
-                    .font(FontId::proportional(12.5))
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(RichText::new("hey landdive").color(p.faint)),
-            );
-            if start_resp.changed() {
-                *mark_debounced = true;
-            }
-            if start_resp.lost_focus() && s.dirty_since.is_some() {
-                *save_immediate = true;
-            }
+            ui.columns(2, |cols| {
+                cols[0].label(
+                    RichText::new("Start phrases (one per line)")
+                        .size(11.5)
+                        .color(p.muted),
+                );
+                let start_resp = cols[0].add(
+                    TextEdit::multiline(&mut s.wake_start_text)
+                        .font(FontId::proportional(12.5))
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(RichText::new("hey landdive").color(p.faint)),
+                );
+                if native_audio && start_resp.changed() {
+                    *mark_debounced = true;
+                }
+                if native_audio && start_resp.lost_focus() && s.dirty_since.is_some() {
+                    *save_immediate = true;
+                }
 
-            cols[1].label(
-                RichText::new("Stop phrases (one per line)")
-                    .size(11.5)
-                    .color(p.muted),
-            );
-            let stop_resp = cols[1].add(
-                TextEdit::multiline(&mut s.wake_stop_text)
-                    .font(FontId::proportional(12.5))
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(RichText::new("stop landdive").color(p.faint)),
-            );
-            if stop_resp.changed() {
-                *mark_debounced = true;
-            }
-            if stop_resp.lost_focus() && s.dirty_since.is_some() {
-                *save_immediate = true;
-            }
-        });
+                cols[1].label(
+                    RichText::new("Stop phrases (one per line)")
+                        .size(11.5)
+                        .color(p.muted),
+                );
+                let stop_resp = cols[1].add(
+                    TextEdit::multiline(&mut s.wake_stop_text)
+                        .font(FontId::proportional(12.5))
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(RichText::new("stop landdive").color(p.faint)),
+                );
+                if native_audio && stop_resp.changed() {
+                    *mark_debounced = true;
+                }
+                if native_audio && stop_resp.lost_focus() && s.dirty_since.is_some() {
+                    *save_immediate = true;
+                }
+            });
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Model dir").size(12.0).color(p.muted));
-            let dir_resp = ui.add_sized(
-                Vec2::new(ui.available_width(), 24.0),
-                TextEdit::singleline(&mut s.wake_model_dir)
-                    .font(FontId::proportional(12.0))
-                    .hint_text(RichText::new("Default offline model cache").color(p.faint)),
-            );
-            if dir_resp.changed() {
-                *mark_debounced = true;
-            }
-            if dir_resp.lost_focus() && s.dirty_since.is_some() {
-                *save_immediate = true;
-            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Model dir").size(12.0).color(p.muted));
+                let dir_resp = ui.add_sized(
+                    Vec2::new(ui.available_width(), 24.0),
+                    TextEdit::singleline(&mut s.wake_model_dir)
+                        .font(FontId::proportional(12.0))
+                        .hint_text(RichText::new("Default offline model cache").color(p.faint)),
+                );
+                if native_audio && dir_resp.changed() {
+                    *mark_debounced = true;
+                }
+                if native_audio && dir_resp.lost_focus() && s.dirty_since.is_some() {
+                    *save_immediate = true;
+                }
+            });
         });
     }
 
@@ -7461,7 +9769,7 @@ impl BarApp {
                 TextEdit::singleline(&mut s.action_description)
                     .font(FontId::proportional(12.0))
                     .hint_text(
-                        RichText::new("One-line description shown to Skydive").color(p.faint),
+                        RichText::new("向模型展示的一句话功能描述").color(p.faint),
                     ),
             );
         });
@@ -7601,9 +9909,9 @@ impl BarApp {
 
         let Some(report) = &self.state.diagnostics.report else {
             let msg = if self.state.diagnostics.running {
-                "Running local diagnostics and account checks…"
+                "正在执行本地环境与配置体检…"
             } else {
-                "Checks display & overlay support, helper binaries, local tools, wake-word model cache, and ChatGPT/Skydive account availability. No WebRTC session is started."
+                "检查显示器与透明画布支持、大模型端点配置、本地工具及语音组件可用性（不会启动实际会话，密钥全程脱敏）。"
             };
             ui.label(RichText::new(msg).size(12.0).color(p.muted));
             return;
@@ -7697,20 +10005,98 @@ impl BarApp {
             Mode::Windows => "Windows",
             Mode::Sandbox => "Sandbox",
             Mode::Android => "Android",
+            Mode::Ios => "iOS",
         }
+    }
+
+    fn step_mic_smoother(&mut self, now: Instant) -> bool {
+        let mic_target = if self.state.mic_wave_active() {
+            self.state.mic_level
+        } else {
+            self.mic_smoother.reset();
+            0.0
+        };
+        self.mic_smoother.step(mic_target, now)
     }
 
     /// Keeps the window exactly the size of its content. Equal size limits make
     /// tiling compositors float the bar.
     fn fit_size(&mut self, ctx: &egui::Context, width: f32, content_height: f32) {
+        self.fit_size_at(ctx, width, content_height, Instant::now());
+    }
+
+    fn fit_size_at(&mut self, ctx: &egui::Context, width: f32, content_height: f32, now: Instant) {
         let size = Vec2::new(width, content_height.ceil());
         if (size - self.requested_size).abs().max_elem() < 0.5 {
-            return;
+            // The compositor sometimes drops a resize, which leaves the expanded controls
+            // squeezed into the collapsed window. Ask again while the real size disagrees.
+            let actual = ctx.input(|i| i.viewport().inner_rect.map(|rect| rect.size()));
+            let mismatched = actual.is_some_and(|actual| (actual - size).abs().max_elem() > 2.0);
+            if !mismatched {
+                self.resize_retries = 0;
+                return;
+            }
+            if self.resize_retries >= MAX_RESIZE_RETRIES {
+                return;
+            }
+            let elapsed = now.saturating_duration_since(self.requested_at);
+            if elapsed < RESIZE_RETRY_DELAY {
+                ctx.request_repaint_after(RESIZE_RETRY_DELAY.saturating_sub(elapsed));
+                return;
+            }
+            self.resize_retries += 1;
+        } else {
+            self.resize_retries = 0;
         }
         self.requested_size = size;
+        self.requested_at = now;
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+    }
+}
+
+fn llm_reasoning_effort_meta(effort: &str) -> (&'static str, &'static str) {
+    match effort {
+        "" => (
+            "默认",
+            "沿用模型默认推理配置，不额外下发 reasoning_effort / thinking 参数",
+        ),
+        "none" => (
+            "无 (none)",
+            "尽量关闭扩展思考以降低延迟（Gemini Pro 会自动保底最小预算以防 400）",
+        ),
+        "xlow" => ("极低 (xlow)", "极轻量推理思考预算，响应更快"),
+        "low" => ("低 (low)", "轻量推理，平衡速度与准确度"),
+        "medium" => ("中 (medium)", "中等深度推理，适合常规多步桌面操作"),
+        "high" => ("高 (high)", "深度推理，适合复杂跨应用规划任务"),
+        "xhigh" => ("极高 (xhigh)", "最高强度深度推理，适合极复杂桌面决策"),
+        _ => ("自定义", "自定义推理强度档位"),
+    }
+}
+
+fn llm_service_tier_meta(tier: &str) -> (&'static str, &'static str) {
+    match tier {
+        "" => ("默认", "不下发 service_tier，沿用服务端默认调度通道"),
+        "fast" => (
+            "极速优先 (fast)",
+            "优先低延迟调度（OpenAI 兼容接口自动映射为 service_tier = priority）",
+        ),
+        "flex" => (
+            "弹性 (flex)",
+            "透传 service_tier = flex，适合低成本弹性队列调度",
+        ),
+        _ => ("自定义", "自定义服务加速通道"),
+    }
+}
+
+fn format_memory_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
     }
 }
 
@@ -7920,6 +10306,7 @@ enum Lead {
     Eye {
         visible: bool,
     },
+    ClearOverlay,
 }
 
 #[derive(Clone, Copy)]
@@ -8016,6 +10403,7 @@ fn button_raw(
     let icon_width = match lead {
         Lead::None => 0.0,
         Lead::Eye { .. } => 13.0,
+        Lead::ClearOverlay => 13.0,
         Lead::Mic { .. } => 16.0,
         Lead::Spinner => 13.0,
         _ => LEAD_SIZE,
@@ -8113,6 +10501,14 @@ fn button_raw(
                 };
                 paint_eye(painter, eye_center, tint.text, visible);
             }
+            Lead::ClearOverlay => {
+                let clear_center = if label.is_empty() {
+                    rect.center()
+                } else {
+                    center
+                };
+                paint_clear_overlay(painter, clear_center, tint.text);
+            }
         }
         painter.galley(
             Pos2::new(left + lead_width, rect.center().y - galley.size().y / 2.0),
@@ -8177,7 +10573,7 @@ fn audio_device_picker(
             });
         if unavailable {
             combo.response.on_hover_text(
-                "Saved device is currently disconnected; Freefall will fall back to the system default.",
+                "已保存的音频设备当前已断开，Landdive 将自动回退到系统默认设备。",
             );
         }
     });
@@ -8356,15 +10752,64 @@ fn paint_eye(painter: &egui::Painter, center: Pos2, color: Color32, visible: boo
     }
 }
 
+fn paint_clear_overlay(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    // Angled eraser outline + baseline sweep for clear-canvas action.
+    let body = vec![
+        center + Vec2::new(-5.5, 1.5),
+        center + Vec2::new(-0.5, -4.5),
+        center + Vec2::new(5.5, 0.0),
+        center + Vec2::new(1.5, 4.5),
+        center + Vec2::new(-3.0, 4.5),
+    ];
+    painter.add(egui::Shape::closed_line(body, stroke));
+    painter.line_segment(
+        [center + Vec2::new(-5.0, 5.2), center + Vec2::new(5.5, 5.2)],
+        Stroke::new(1.4, color),
+    );
+}
+
+fn overlay_clear_button(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
+    let response = button_raw(
+        ui,
+        "",
+        p.warning_tint(),
+        Lead::ClearOverlay,
+        true,
+        ButtonSpec::CLOSE,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "清空桌面标注"));
+    response.on_hover_text("清空桌面标注（不中断当前会话）")
+}
+
+fn format_duration_ms(duration_ms: u64) -> String {
+    if duration_ms < 1000 {
+        format!("{duration_ms}ms")
+    } else if duration_ms < 60_000 {
+        format!("{:.1}s", duration_ms as f64 / 1000.0)
+    } else {
+        let secs = duration_ms / 1000;
+        let mins = secs / 60;
+        let rem = secs % 60;
+        format!("{mins}m {rem}s")
+    }
+}
+
+fn format_cost_usd(cost_usd: f64) -> String {
+    if !cost_usd.is_finite() || cost_usd <= 0.0 {
+        "$0.0000".to_owned()
+    } else if cost_usd < 0.01 {
+        format!("${cost_usd:.4}")
+    } else {
+        format!("${cost_usd:.3}")
+    }
+}
+
 fn overlay_eye_button(ui: &mut egui::Ui, p: &Palette, visible: bool) -> egui::Response {
     let (tint, hint, label) = if visible {
-        (
-            p.accent_tint(),
-            "Hide overlay ink without erasing drawings",
-            "Hide ink",
-        )
+        (p.accent_tint(), "暂时隐藏透明画布但不擦除标注", "隐藏标注")
     } else {
-        (p.warning_tint(), "Show hidden overlay ink", "Show ink")
+        (p.warning_tint(), "重新显示隐藏的透明标注画布", "显示标注")
     };
     let response = button_raw(ui, "", tint, Lead::Eye { visible }, true, ButtonSpec::CLOSE);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, visible, label));
@@ -8373,7 +10818,7 @@ fn overlay_eye_button(ui: &mut egui::Ui, p: &Palette, visible: bool) -> egui::Re
 
 fn mic_button(ui: &mut egui::Ui, p: &Palette, state: &BarState, level: f32) -> egui::Response {
     let on = state.mic_on();
-    let active_level = if state.mic_listening() {
+    let active_level = if state.mic_wave_active() {
         sanitize_level(level)
     } else {
         0.0
@@ -8455,7 +10900,7 @@ fn primary_session_button(ui: &mut egui::Ui, p: &Palette, state: &BarState) -> e
                 true,
                 ButtonSpec::ACTION,
             )
-            .on_hover_text("登录 ChatGPT 账号以连接 Skydive");
+            .on_hover_text("登录 ChatGPT 账号以连接实时会话");
         }
     }
     session_button(ui, p, state.connection, state.uses_custom_llm())
@@ -8473,9 +10918,9 @@ fn session_button(
             p.primary_tint(),
             Lead::Dot { filled: false },
             if uses_custom_llm {
-                "连接视觉 Agent 会话（无需登录 ChatGPT）"
+                "开始视觉 Agent 任务（无需登录 ChatGPT）"
             } else {
-                "启动 Skydive 会话"
+                "启动实时 WebRTC 会话"
             },
         ),
         ConnectionState::Connecting => (
@@ -8498,6 +10943,30 @@ fn session_button(
         ),
     };
     button(ui, label, tint, lead, true, ButtonSpec::ACTION).on_hover_text(hint)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeDragOutcome {
+    /// A native platform drag started cleanly; do not emit `ViewportCommand::StartDrag`.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    Started,
+    /// A native platform drag is already in progress; suppress duplicate triggers.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    AlreadyActive,
+    /// Native drag could not start; fall back to `ViewportCommand::StartDrag`.
+    Fallback,
+}
+
+fn dispatch_bar_drag(handle: &egui::Response, start_native: impl FnOnce() -> NativeDragOutcome) {
+    if !handle.drag_started_by(egui::PointerButton::Primary) {
+        return;
+    }
+    match start_native() {
+        NativeDragOutcome::Started | NativeDragOutcome::AlreadyActive => {}
+        NativeDragOutcome::Fallback => {
+            handle.ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+    }
 }
 
 fn configure_visuals(ctx: &egui::Context, p: &Palette) {
@@ -8539,15 +11008,55 @@ impl eframe::App for BarApp {
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         {
-            let mut slot = self.repaint.lock().unwrap();
+            let mut slot = self.repaint.lock().unwrap_or_else(|e| e.into_inner());
             if slot.is_none() {
                 *slot = Some(ctx.clone());
             }
         }
         self.drain_events(ctx);
+        self.sync_confirm_attention(ctx);
+        if let Some(action) = self.state.poll_confirm_timeout(Instant::now()) {
+            self.dispatch(action);
+            ctx.request_repaint();
+        }
+        if self.state.pending_confirm.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+
+        if self.state.base_opts.idle_timeout.is_some()
+            && self.state.connection == ConnectionState::Connected
+            && ctx.input(|i| {
+                i.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Key { pressed: true, .. }
+                            | egui::Event::PointerButton { pressed: true, .. }
+                            | egui::Event::MouseWheel { .. }
+                    )
+                })
+            })
+            && should_emit_bar_input(
+                self.state.connection,
+                self.state.base_opts.idle_timeout,
+                &mut self.last_bar_input,
+                Instant::now(),
+            )
+        {
+            self.dispatch(BarAction::BarInput);
+        }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
-            match self.state.close_behavior(self.tray.is_available()) {
+            let behavior = self.state.close_behavior(self.tray.is_available());
+            crate::output::append_runtime_log(
+                "BAR",
+                &format!(
+                    "viewport close_requested behavior={behavior:?} active={}",
+                    self.state.is_active()
+                ),
+            );
+            match behavior {
                 CloseBehavior::HideToTray => {
                     ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                     self.hide_to_tray(ctx);
@@ -8563,6 +11072,8 @@ impl eframe::App for BarApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.windows_drag.sync_window_handle(_frame);
         let ctx = ui.ctx().clone();
         let p = self.palette;
         self.drain_events(&ctx);
@@ -8585,20 +11096,13 @@ impl eframe::App for BarApp {
         {
             self.dispatch(action);
         }
-        let current_confirm_id = self
-            .state
-            .pending_confirm
-            .as_ref()
-            .map(|req| req.command_id.clone());
-        if current_confirm_id != self.last_confirm_id {
-            if current_confirm_id.is_some() {
-                ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
-                    egui::UserAttentionType::Informational,
-                ));
-            }
-            self.last_confirm_id = current_confirm_id;
+        self.sync_confirm_attention(&ctx);
+        if let Some(action) = self.state.poll_confirm_timeout(now) {
+            self.dispatch(action);
+            ctx.request_repaint();
         }
         if self.state.pending_confirm.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(500));
             let typing = ctx.egui_wants_keyboard_input();
             let pressed = ctx.input(|i| {
                 let alt = i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command;
@@ -8617,13 +11121,7 @@ impl eframe::App for BarApp {
         if self.state.double_escape.armed_at(now) {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
-        let mic_target = if self.state.mic_listening() {
-            self.state.mic_level
-        } else {
-            self.mic_smoother.reset();
-            0.0
-        };
-        if self.mic_smoother.step(mic_target, now) {
+        if self.step_mic_smoother(now) {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
         if self.state.diagnostics.copied_recently(now)
@@ -8677,7 +11175,7 @@ impl eframe::App for BarApp {
         {
             BAR_WIDTH_COLLAPSED
         } else if self.state.live_overlay.is_some() {
-            BAR_WIDTH_COMPACT + ButtonSpec::CLOSE.min_width + 6.0
+            BAR_WIDTH_COMPACT + (ButtonSpec::CLOSE.min_width + 6.0) * 2.0
         } else {
             BAR_WIDTH_COMPACT
         };
@@ -8686,6 +11184,12 @@ impl eframe::App for BarApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::output::append_runtime_log(
+            "BAR",
+            &format!("on_exit quitting={} active={}", self.quitting, self.state.is_active()),
+        );
+        #[cfg(windows)]
+        self.windows_drag.detach();
         if self.state.settings.dirty_since.is_some() {
             let _ = self.state.settings.save_now();
         }
@@ -8711,6 +11215,8 @@ fn load_png(png: &[u8]) -> Result<egui::ColorImage> {
 }
 
 pub fn run(opts: Options, runtime: Handle) -> Result<()> {
+    crate::output::enable_bar_mode();
+    update::cleanup_staged_updates();
     #[cfg(target_os = "linux")]
     let opts = {
         let mut opts = opts;
@@ -8760,6 +11266,9 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         connection: ConnectionState::Disconnected,
         wake_word: opts.wake_word_enabled(),
         wake_ready: false,
+        wake_available: opts.transport() == Transport::Rust,
+        update_available: false,
+        agent_mode: opts.llm_config().agent_mode,
     };
     let tray_tx = event_tx.clone();
     let tray_repaint = repaint.clone();
@@ -8771,6 +11280,14 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         }),
     );
 
+    crate::overlay::set_default_ink_ttl_secs(opts.loaded_config.ink_ttl_secs.unwrap_or(0));
+    let hotkey_tx = event_tx.clone();
+    let hotkey_repaint = repaint.clone();
+    let hotkey_callback: hotkey::HotkeyCallback = Arc::new(move || {
+        emit(&hotkey_tx, &hotkey_repaint, BarEvent::Activate);
+    });
+
+    let relaunch_after_exit: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     let driver = spawn_driver(
         &runtime,
         opts.clone(),
@@ -8778,9 +11295,15 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         action_rx,
         event_tx,
         repaint.clone(),
+        relaunch_after_exit.clone(),
     );
 
-    let initial_size = [BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL];
+    let start_expanded = !opts.demo && !opts.llm_config().is_ready();
+    let initial_size = if start_expanded {
+        [expanded_bar_width(opts.mode), 220.0]
+    } else {
+        [BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL]
+    };
     let state_path = bar_state_path();
     let restored_position = if is_wayland_window_session() {
         None
@@ -8795,8 +11318,13 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
             })
     };
     let initial_position = restored_position.map(|p| BarPosition { x: p.x, y: p.y });
+    let initial_level = match opts.loaded_config.keep_on_top {
+        Some(true) => egui::WindowLevel::AlwaysOnTop,
+        Some(false) => egui::WindowLevel::Normal,
+        None => initial_window_level(is_x11_window_session()),
+    };
     let mut viewport = ViewportBuilder::default()
-        .with_title("Landdive")
+        .with_title(brand::APP_NAME)
         .with_app_id("landdive-bar")
         .with_icon(icon)
         .with_inner_size(initial_size)
@@ -8805,7 +11333,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         .with_decorations(false)
         .with_transparent(true)
         .with_resizable(false)
-        .with_window_level(initial_window_level(is_x11_window_session()));
+        .with_window_level(initial_level);
     if let Some(pos) = restored_position {
         viewport = viewport.with_position(pos);
     }
@@ -8820,6 +11348,18 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         "Landdive",
         native_options,
         Box::new(move |cc| {
+            #[cfg(windows)]
+            if let Some(window) = cc.winit_window() {
+                use winit::platform::windows::{CornerPreference, WindowExtWindows as _};
+                // egui-winit 0.38 enables undecorated_shadow for undecorated
+                // non-fullscreen viewports even when transparent, which triggers
+                // winit's 1px WM_NCCALCSIZE shift and rectangular DWM drop shadow.
+                // Clear that along with Windows 11 DWM corner rounding and border
+                // chrome while the window is still hidden.
+                window.set_undecorated_shadow(false);
+                window.set_corner_preference(CornerPreference::DoNotRound);
+                window.set_border_color(None);
+            }
             configure_visuals(&cc.egui_ctx, &palette);
             crate::fonts::install(&cc.egui_ctx);
             let wordmark_light = cc.egui_ctx.load_texture(
@@ -8837,26 +11377,51 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 mark,
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             );
-            Ok(Box::new(BarApp::new(
-                opts,
-                wordmark_light,
-                wordmark_dark,
-                mark,
-                action_tx,
-                event_rx,
-                repaint,
-                state_path,
-                initial_position,
-                tray,
-            )))
+            Ok(Box::new(
+                BarApp::new(
+                    opts,
+                    wordmark_light,
+                    wordmark_dark,
+                    mark,
+                    action_tx,
+                    event_rx,
+                    repaint,
+                    state_path,
+                    initial_position,
+                    tray,
+                )
+                .with_global_hotkey(hotkey_callback),
+            ))
         }),
     );
+
+    match &ui_result {
+        Ok(()) => crate::output::append_runtime_log("BAR", "eframe::run_native returned Ok(())"),
+        Err(e) => crate::output::append_runtime_log("BAR", &format!("eframe::run_native error: {e}")),
+    }
 
     let _ = shutdown_tx.send(BarAction::Shutdown);
     runtime.block_on(async {
         let _ = tokio::time::timeout(Duration::from_secs(5), driver).await;
     });
     drop(instance_guard);
+
+    if let Some(relaunch_path) = relaunch_after_exit
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        if let Err(err) = std::process::Command::new(&relaunch_path)
+            .args(&args)
+            .spawn()
+        {
+            eprintln!(
+                "landdive: warning: failed to relaunch updated AppImage {}: {err:#}",
+                relaunch_path.display()
+            );
+        }
+    }
 
     ui_result.map_err(|e| anyhow::anyhow!("Native control bar failed: {e}"))
 }
@@ -8882,6 +11447,104 @@ mod tests {
     }
 
     #[test]
+    fn bar_drag_only_starts_for_primary_button_and_respects_native_outcomes() {
+        let run_drag_attempt = |button: Option<egui::PointerButton>, outcome: NativeDragOutcome| {
+            let ctx = egui::Context::default();
+            let handle_rect = egui::Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(64.0, 32.0));
+            let center = handle_rect.center();
+
+            // First pass lays out the drag handle.
+            let mut first = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(handle_rect),
+                    events: vec![egui::Event::PointerMoved(center)],
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = ui.interact(
+                        handle_rect,
+                        ui.scope_id().with("drag_target"),
+                        Sense::drag(),
+                    );
+                },
+            );
+            first.textures_delta.clear();
+
+            // Second pass presses the requested mouse button (if any) on the handle.
+            let mut events = vec![egui::Event::PointerMoved(center)];
+            if let Some(button) = button {
+                events.push(egui::Event::PointerButton {
+                    pos: center,
+                    button,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut native_calls = 0usize;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(handle_rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let resp = ui.interact(
+                        handle_rect,
+                        ui.scope_id().with("drag_target"),
+                        Sense::drag(),
+                    );
+                    dispatch_bar_drag(&resp, || {
+                        native_calls += 1;
+                        outcome
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            let sent_start_drag = output
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|vp| vp.commands.contains(&ViewportCommand::StartDrag));
+            (native_calls, sent_start_drag)
+        };
+
+        // Primary drag with Fallback emits ViewportCommand::StartDrag.
+        assert_eq!(
+            run_drag_attempt(
+                Some(egui::PointerButton::Primary),
+                NativeDragOutcome::Fallback
+            ),
+            (1, true)
+        );
+        // Primary drag handled natively suppresses ViewportCommand::StartDrag.
+        assert_eq!(
+            run_drag_attempt(
+                Some(egui::PointerButton::Primary),
+                NativeDragOutcome::Started
+            ),
+            (1, false)
+        );
+        // Primary drag while already active suppresses duplicate fallback StartDrag.
+        assert_eq!(
+            run_drag_attempt(
+                Some(egui::PointerButton::Primary),
+                NativeDragOutcome::AlreadyActive
+            ),
+            (1, false)
+        );
+        // Secondary, middle, and hover-only interactions never start a window drag.
+        for button in [
+            Some(egui::PointerButton::Secondary),
+            Some(egui::PointerButton::Middle),
+            None,
+        ] {
+            assert_eq!(
+                run_drag_attempt(button, NativeDragOutcome::Fallback),
+                (0, false)
+            );
+        }
+    }
+
+    #[test]
     fn double_escape_triggers_within_window_and_resets() {
         let mut detector = DoubleEscape::with_window(Duration::from_millis(800));
         let t0 = Instant::now();
@@ -8897,6 +11560,94 @@ mod tests {
         assert!(!detector.armed_at(t0 + Duration::from_millis(1201)));
         // Immediate third press does not re-trigger without another pair.
         assert!(!detector.record(t0 + Duration::from_millis(1300)));
+    }
+
+    #[test]
+    fn chromium_bar_is_text_only_with_no_implicit_deadline() {
+        let mut opts = Options::parse_from(["freefall", "--bar", "--transport", "chrome"]);
+        opts.loaded_config.mic = Some(true);
+        opts.loaded_config.system_audio = Some(true);
+        opts.validate().unwrap();
+        let mut state = BarState::new(opts);
+        assert!(state.toggle_mic().is_none());
+        assert_eq!(state.toggle_wake_word(true), BarAction::SetWakeWord(false));
+        assert!(!state.wake_word);
+        assert!(!state.tray_state().wake_available);
+        let session = state.session_options(Some("hello".into()));
+        assert_eq!(session.transport(), Transport::Chrome);
+        assert!(session.bar && !session.ui);
+        assert_eq!(session.limit(), None);
+        assert!(!session.mic() && !session.system_audio() && !session.wake_word_enabled());
+        assert!(!session.browser_mic());
+    }
+
+    #[test]
+    fn save_bar_defaults_preserves_mic_and_wake_under_chromium_transport() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_dir = dir.path().join("landdive");
+        std::fs::create_dir_all(&config_dir)?;
+        std::fs::write(
+            config_dir.join("config.toml"),
+            "mic = true\nwake_word = true\noverlay = true\nmonitors = \"focused\"\n",
+        )?;
+
+        let mut opts = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--mode",
+            "linux",
+            "--transport",
+            "chrome",
+        ]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(opts);
+        assert!(!state.mic && !state.wake_word);
+        assert!(state.settings.mic && state.settings.wake_enabled);
+
+        state.overlay = false;
+        state.monitors = Monitors::All;
+        let saved = state
+            .save_bar_defaults()
+            .expect("save bar defaults under chrome transport");
+        assert_eq!(saved.mic, Some(true));
+        assert!(saved.resolved_wake_config().enabled);
+        assert_eq!(saved.overlay, Some(false));
+        assert_eq!(saved.monitors, Some(Monitors::All));
+
+        // Reloading under the default native Rust transport must keep mic & wake_word enabled.
+        let mut native_opts = Options::parse_from(["freefall", "--bar", "--mode", "linux"]);
+        native_opts.load_session_config_in(Some(dir.path()))?;
+        assert!(native_opts.mic());
+        assert!(native_opts.wake_word_enabled());
+        assert!(!native_opts.overlay());
+        assert_eq!(native_opts.monitors(), Monitors::All);
+        Ok(())
+    }
+
+    #[test]
+    fn bar_classifies_browser_fatal_and_js_errors_as_persistent_errors() {
+        for line in [
+            "[FATAL] H.264 unavailable",
+            "[JS ERR] ReferenceError: boom",
+            "[JS REJECT] AbortError",
+        ] {
+            let mut state = BarState::new(Options::parse_from([
+                "freefall",
+                "--bar",
+                "--transport",
+                "chrome",
+            ]));
+            state.apply_event(SessionEvent::State(ConnectionState::Connecting));
+            state.apply_event(SessionEvent::Log(line.to_owned()));
+            assert_eq!(state.logs.back().unwrap().kind, LogKind::Error, "{line}");
+            assert!(matches!(state.status_tone, Tone::Error), "{line}");
+            assert_eq!(state.status_line, line);
+
+            // Disconnecting afterwards must not overwrite the fatal/JS error status line.
+            state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+            assert_eq!(state.status_line, line);
+            assert!(matches!(state.status_tone, Tone::Error));
+        }
     }
 
     #[test]
@@ -9681,6 +12432,7 @@ mod tests {
             action_rx,
             event_tx,
             repaint,
+            Arc::new(Mutex::new(None)),
         );
 
         // Unrelated autosave (toggling Dark) must preserve wake_word = true on disk
@@ -10470,6 +13222,7 @@ mod tests {
             action_rx,
             event_tx,
             repaint,
+            Arc::new(Mutex::new(None)),
         );
         action_tx
             .send(BarAction::UpdateSessionContext(Some("Wake note".into())))
@@ -11268,6 +14021,68 @@ mod tests {
     }
 
     #[test]
+    fn profile_changes_apply_to_new_connections_and_wake_sessions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("auth.json");
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar"]));
+        let prefs = DriverPrefs::from_options(&state.base_opts);
+        let original = prefs.wake_session_options(&state.base_opts);
+        let accounts = state
+            .base_opts
+            .accounts
+            .edit_at(&path, auth::AccountEdit::Add("Studio".into()))?;
+        state.diagnostics.show_details = true;
+        state.apply_bar_event(BarEvent::AccountsChanged(Ok(accounts.clone())));
+        assert_eq!(state.auth_status, AuthStatus::Unknown);
+        assert!(!state.diagnostics.show_details);
+        assert_eq!(state.session_options(None).accounts, accounts);
+        assert_eq!(
+            prefs.wake_session_options(&state.base_opts).accounts,
+            accounts
+        );
+        assert_eq!(original.accounts.label(), "Default");
+        state.apply_bar_event(BarEvent::AccountsChanged(Err("save failed".into())));
+        assert_eq!(state.session_options(None).accounts, accounts);
+        Ok(())
+    }
+
+    #[test]
+    fn reload_accounts_recovers_when_cli_override_profile_is_removed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("auth.json");
+        let work =
+            auth::Accounts::default().edit_at(&path, auth::AccountEdit::Add("Work".into()))?;
+        let _empty = work.edit_at(&path, auth::AccountEdit::RemoveCurrent)?;
+
+        let mut requested = Some("Work".to_owned());
+        let (next, err) = reload_accounts_with(&mut requested, |name| {
+            auth::Accounts::load_at(Some(&path), name, false)
+        });
+        assert_eq!(requested, None);
+        assert_eq!(next, Some(auth::Accounts::default()));
+        assert!(err.as_deref().is_some_and(|e| e.contains("Work")));
+
+        // If the underlying store itself is unreadable, keep the override intact and report error.
+        let mut corrupt_requested = Some("Work".to_owned());
+        std::fs::write(&path, "{not valid json")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let (next, err) = reload_accounts_with(&mut corrupt_requested, |name| {
+            auth::Accounts::load_at(Some(&path), name, false)
+        });
+        assert_eq!(corrupt_requested.as_deref(), Some("Work"));
+        assert_eq!(next, None);
+        assert!(
+            err.as_deref()
+                .is_some_and(|e| e.contains("Invalid Freefall auth file"))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn bar_auth_status_and_in_bar_sign_in_state_transitions() {
         let mut state = BarState::new(Options::parse_from([
             "freefall",
@@ -11635,5 +14450,1436 @@ mod tests {
                 .is_none()
         );
         assert_eq!(state.status_line, "语音播报试听完成");
+    }
+
+    #[test]
+    fn bar_input_only_emits_while_connected_and_is_throttled() {
+        let t0 = Instant::now();
+        let mut last = None;
+
+        assert!(!should_emit_bar_input(
+            ConnectionState::Connected,
+            None,
+            &mut last,
+            t0
+        ));
+        assert!(!should_emit_bar_input(
+            ConnectionState::Disconnected,
+            Some(180),
+            &mut last,
+            t0
+        ));
+        assert!(!should_emit_bar_input(
+            ConnectionState::Connecting,
+            Some(180),
+            &mut last,
+            t0
+        ));
+        assert!(should_emit_bar_input(
+            ConnectionState::Connected,
+            Some(180),
+            &mut last,
+            t0
+        ));
+        assert!(!should_emit_bar_input(
+            ConnectionState::Connected,
+            Some(180),
+            &mut last,
+            t0 + Duration::from_millis(100)
+        ));
+        assert!(should_emit_bar_input(
+            ConnectionState::Connected,
+            Some(180),
+            &mut last,
+            t0 + BAR_INPUT_THROTTLE
+        ));
+    }
+
+    #[test]
+    fn idle_timeout_status_remains_visible_after_disconnect() {
+        let opts = Options::parse_from(["freefall", "--bar", "--idle-timeout", "180"]);
+        let mut state = BarState::new(opts);
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.apply_event(SessionEvent::Status {
+            text: "Disconnected after 180s of inactivity".into(),
+            tone: Tone::Info,
+        });
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+
+        assert_eq!(state.connection, ConnectionState::Disconnected);
+        assert_eq!(state.status_line, "Disconnected after 180s of inactivity");
+        assert!(
+            state
+                .logs
+                .iter()
+                .any(|entry| entry.text == "Disconnected after 180s of inactivity")
+        );
+    }
+
+    #[test]
+    fn eframe_manifest_enables_cross_platform_clipboard() {
+        let manifest: toml::Value =
+            toml::from_str(include_str!("../Cargo.toml")).expect("parse Cargo.toml");
+        let features = manifest["dependencies"]["eframe"]["features"]
+            .as_array()
+            .expect("dependencies.eframe.features array");
+        assert!(
+            features
+                .iter()
+                .any(|feature| feature.as_str() == Some("clipboard")),
+            "eframe must enable the `clipboard` feature across desktop targets so copy/paste uses the OS clipboard"
+        );
+    }
+
+    #[test]
+    fn prompt_input_pastes_unicode_multiline_without_submitting_and_copies_back() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let ctx = egui::Context::default();
+        let logo = ctx.load_texture(
+            "wordmark",
+            load_wordmark(BarTheme::Dark)?,
+            Default::default(),
+        );
+        let (tx, mut actions) = mpsc::unbounded_channel();
+        let mut app = BarApp::new(
+            opts,
+            logo.clone(),
+            logo.clone(),
+            logo,
+            tx,
+            mpsc::unbounded_channel().1,
+            Arc::default(),
+            None,
+            None,
+            TrayHandle::disabled(),
+        );
+        configure_visuals(&ctx, &app.palette);
+        app.state.connection = ConnectionState::Connected;
+        while actions.try_recv().is_ok() {}
+
+        let run_prompt = |app: &mut BarApp, events: Vec<egui::Event>, request_focus: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(420.0, 80.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let resp = app.prompt_field(ui, "Ask Skydive…", false);
+                if request_focus {
+                    resp.request_focus();
+                }
+            });
+            output.textures_delta.clear();
+            output
+        };
+
+        // Focus the prompt input.
+        run_prompt(&mut app, vec![], true);
+
+        // Paste Unicode multiline text (as normalized by egui-winit from the OS clipboard).
+        run_prompt(
+            &mut app,
+            vec![egui::Event::Paste(
+                "你好 👋\nsecond line\nthird line".into(),
+            )],
+            false,
+        );
+        assert_eq!(app.state.prompt_draft, "你好 👋 second line third line");
+        assert!(
+            actions.try_recv().is_err(),
+            "pasting multiline text must not submit the prompt draft"
+        );
+
+        // Select all and copy back to the OS clipboard via egui's OutputCommand::CopyText.
+        let copy_output = run_prompt(
+            &mut app,
+            vec![
+                egui::Event::Key {
+                    key: Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                },
+                egui::Event::Copy,
+            ],
+            false,
+        );
+        assert!(
+            copy_output
+                .platform_output
+                .commands
+                .contains(&egui::OutputCommand::CopyText(
+                    "你好 👋 second line third line".into()
+                )),
+            "copying from the prompt must emit OutputCommand::CopyText"
+        );
+
+        // Pressing Enter submits the pasted draft as a single prompt and clears it.
+        run_prompt(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        );
+        assert_eq!(
+            actions.try_recv().ok(),
+            Some(BarAction::SendText("你好 👋 second line third line".into()))
+        );
+        assert!(app.state.prompt_draft.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn update_state_machine_handles_availability_dismiss_session_guard_and_tray() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, "")?;
+        let mut opts = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        opts.load_session_config()?;
+        let mut state = BarState::new(opts);
+
+        assert!(state.settings.auto_update);
+        assert!(!state.tray_state().update_available);
+        assert!(!state.update.show_banner());
+
+        // Disabling auto_update persists cleanly to config.toml.
+        state.settings.auto_update = false;
+        let saved = state.settings.save_now().expect("save auto_update");
+        assert_eq!(saved.auto_update, Some(false));
+        let _ = state.apply_saved_config(&saved);
+        assert!(!state.base_opts.auto_update());
+
+        // Tray CheckForUpdates focuses the bar and requests a manual update check.
+        let tray_check = state.handle_tray_command(TrayCommand::CheckForUpdates);
+        assert_eq!(tray_check.visibility, Some(true));
+        assert!(tray_check.focus);
+        assert_eq!(
+            tray_check.action,
+            Some(BarAction::CheckForUpdates { manual: true })
+        );
+        assert_eq!(state.update, UpdateUiState::Checking { manual: true });
+
+        let release = ReleaseInfo {
+            tag: "v0.14.0".into(),
+            version: update::Version::parse("0.14.0")?,
+            html_url: "https://github.com/JonePoon/landdive/releases/tag/v0.14.0".into(),
+            notes: "Windows auto-update".into(),
+            checksums_url: Some(
+                "https://github.com/JonePoon/landdive/releases/download/v0.14.0/SHA256SUMS"
+                    .into(),
+            ),
+            asset: Some(update::UpdateAsset {
+                name: "Landdive-0.14.0-x86_64-setup.exe".into(),
+                download_url: "https://github.com/JonePoon/landdive/releases/download/v0.14.0/Landdive-0.14.0-x86_64-setup.exe".into(),
+                size: Some(1024),
+            }),
+        };
+        let kind = InstallKind::WindowsInstaller {
+            install_dir: PathBuf::from(r"C:\Users\test\AppData\Local\Programs\Landdive"),
+            per_machine: false,
+        };
+
+        assert!(
+            state
+                .apply_bar_event(BarEvent::UpdateCheckResult {
+                    manual: false,
+                    result: Ok(UpdateCheckOutcome::Available {
+                        current: update::Version::parse("0.12.9")?,
+                        release: release.clone(),
+                        install_kind: kind.clone(),
+                    }),
+                })
+                .is_none()
+        );
+        assert!(state.update.show_banner());
+        assert!(state.tray_state().update_available);
+
+        // Dismiss hides the banner, and a later background check for the same tag stays dismissed.
+        state.update.dismiss();
+        assert!(!state.update.show_banner());
+        assert!(state.tray_state().update_available);
+        assert!(
+            state
+                .apply_bar_event(BarEvent::UpdateCheckResult {
+                    manual: false,
+                    result: Ok(UpdateCheckOutcome::Available {
+                        current: update::Version::parse("0.12.9")?,
+                        release: release.clone(),
+                        install_kind: kind.clone(),
+                    }),
+                })
+                .is_none()
+        );
+        assert!(!state.update.show_banner());
+
+        // Clicking Update available… in the tray re-shows the banner without re-fetching.
+        let tray_show = state.handle_tray_command(TrayCommand::CheckForUpdates);
+        assert_eq!(tray_show.action, None);
+        assert!(state.update.show_banner());
+
+        // Active session blocks starting an update install.
+        state.connection = ConnectionState::Connected;
+        assert_eq!(state.start_update_install(), None);
+
+        // Once disconnected, install transitions to Downloading and dispatches InstallUpdate.
+        state.connection = ConnectionState::Disconnected;
+        assert_eq!(
+            state.start_update_install(),
+            Some(BarAction::InstallUpdate {
+                release: Box::new(release),
+                install_kind: kind,
+            })
+        );
+        assert!(matches!(state.update, UpdateUiState::Downloading { .. }));
+
+        // Progress and ready-to-exit trigger clean bar shutdown.
+        state.apply_bar_event(BarEvent::UpdateProgress(UpdateProgress::Downloading {
+            downloaded: 512,
+            total: Some(1024),
+        }));
+        state.apply_bar_event(BarEvent::UpdateProgress(UpdateProgress::Verifying));
+        assert!(matches!(state.update, UpdateUiState::Verifying { .. }));
+
+        let exit = state
+            .apply_bar_event(BarEvent::UpdateReadyToExit {
+                tag: "v0.14.0".into(),
+            })
+            .expect("ready-to-exit should request shutdown");
+        assert!(exit.quit);
+        assert_eq!(exit.action, Some(BarAction::Shutdown));
+        Ok(())
+    }
+
+    #[test]
+    fn first_launch_auto_expands_only_when_llm_unready_and_not_demo() {
+        let unready = Options::parse_from([
+            "landdive",
+            "--bar",
+            "--provider",
+            "deepseek",
+            "--llm-api-key",
+            "",
+            "--llm-api-key-env",
+            "LANDDIVE_NONEXISTENT_ONBOARDING_KEY_999",
+        ]);
+        let unready_state = BarState::new(unready);
+        assert!(
+            unready_state.expanded,
+            "first launch without an API key must auto-expand for onboarding"
+        );
+
+        let ready = Options::parse_from(["landdive", "--bar", "--provider", "ollama"]);
+        let ready_state = BarState::new(ready);
+        assert!(
+            !ready_state.expanded,
+            "ready local Ollama config should stay compact on launch"
+        );
+
+        let mut demo_opts = Options::parse_from([
+            "landdive",
+            "--bar",
+            "--provider",
+            "deepseek",
+            "--llm-api-key",
+            "",
+            "--llm-api-key-env",
+            "LANDDIVE_NONEXISTENT_ONBOARDING_KEY_999",
+        ]);
+        demo_opts.demo = true;
+        let demo_state = BarState::new(demo_opts);
+        assert!(
+            !demo_state.expanded,
+            "demo launches must not auto-expand the onboarding panel"
+        );
+    }
+
+    #[test]
+    fn push_log_caps_entries_at_max_bar_logs_and_adjusts_copy_feedback() {
+        let mut state = BarState::new(Options::parse_from(["landdive", "--bar"]));
+        let now = Instant::now();
+        for i in 0..(MAX_BAR_LOGS + 25) {
+            state.push_log(LogKind::Status, format!("log-{i}"));
+        }
+        assert_eq!(state.logs.len(), MAX_BAR_LOGS);
+        assert_eq!(state.logs.front().unwrap().text, "log-25");
+        assert_eq!(
+            state.logs.back().unwrap().text,
+            format!("log-{}", MAX_BAR_LOGS + 24)
+        );
+
+        // Copying index 2 then pushing 1 overflow entry shifts feedback to index 1.
+        assert!(state.copy_log_entry(2, now).is_some());
+        state.push_log(LogKind::Status, "log-overflow");
+        assert_eq!(state.logs.len(), MAX_BAR_LOGS);
+        assert_eq!(
+            state.active_log_copy_feedback(now),
+            Some(LogCopyFeedback::Entry(1))
+        );
+    }
+
+    #[test]
+    fn hidden_bar_auto_wakes_when_confirm_prompt_arrives() {
+        let mut state = BarState::new(Options::parse_from([
+            "landdive",
+            "--bar",
+            "--provider",
+            "ollama",
+        ]));
+        state.bar_visible = false;
+        let req = ConfirmRequest {
+            command_id: "confirm-hidden-1".into(),
+            title: "删除重要文件？".into(),
+            detail: Some("即将执行 rm 操作".into()),
+        };
+        let effect = state
+            .apply_bar_event(BarEvent::Session(SessionEvent::ConfirmPrompt(Some(
+                req.clone(),
+            ))))
+            .expect("confirm prompt while hidden must emit wake-up effect");
+        assert!(state.bar_visible);
+        assert_eq!(effect.visibility, Some(true));
+        assert!(effect.focus);
+        assert_eq!(state.pending_confirm.as_ref(), Some(&req));
+    }
+
+    #[test]
+    fn startup_registry_command_quotes_exe_path_with_bar_flag() {
+        let cmd = startup_registry_command(Path::new(r"C:\Program Files\Landdive\landdive.exe"));
+        assert_eq!(cmd, "\"C:\\Program Files\\Landdive\\landdive.exe\" --bar");
+    }
+
+    #[test]
+    fn settings_editor_persists_keep_on_top_launch_at_startup_and_license_key() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("landdive").join("config.toml");
+        std::fs::create_dir_all(config_path.parent().unwrap())?;
+        std::fs::write(&config_path, "schema_version = 2\n")?;
+
+        let mut opts = Options::parse_from([
+            "landdive",
+            "--bar",
+            "--mode",
+            "windows",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        opts.load_session_config()?;
+        let mut state = BarState::new(opts);
+
+        assert_eq!(state.settings.keep_on_top, default_keep_on_top());
+        assert!(!state.settings.launch_at_startup);
+        assert!(state.settings.license_key.is_empty());
+
+        let toggled_on_top = !default_keep_on_top();
+        state.settings.keep_on_top = toggled_on_top;
+        state.settings.launch_at_startup = true;
+        state.settings.license_key = "  LDIVE1.invalid.sig  ".into();
+
+        let saved = state
+            .settings
+            .save_now()
+            .expect("save commercial desktop preferences");
+        assert_eq!(saved.schema_version, Some(2));
+        assert_eq!(saved.keep_on_top, Some(toggled_on_top));
+        assert_eq!(saved.launch_at_startup, Some(true));
+        assert_eq!(saved.license_key.as_deref(), Some("LDIVE1.invalid.sig"));
+
+        let reloaded = ConfigFile::load_from_path(&config_path)?;
+        assert_eq!(reloaded.schema_version, Some(2));
+        assert_eq!(reloaded.keep_on_top, Some(toggled_on_top));
+        assert_eq!(reloaded.launch_at_startup, Some(true));
+        assert_eq!(reloaded.license_key.as_deref(), Some("LDIVE1.invalid.sig"));
+
+        let status = evaluate_license(reloaded.license_key.as_deref());
+        assert_eq!(status.tier, LicenseTier::Free);
+        assert!(!status.valid);
+        Ok(())
+    }
+
+    #[test]
+    fn confirm_banner_60s_failsafe_auto_denies_logs_and_resets_timer() {
+        let mut state = BarState::new(Options::parse_from([
+            "landdive",
+            "--bar",
+            "--provider",
+            "ollama",
+        ]));
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+
+        let req1 = ConfirmRequest {
+            command_id: "risk-1".into(),
+            title: "执行高危删除？".into(),
+            detail: Some("删除临时目录".into()),
+        };
+        state.apply_event(SessionEvent::ConfirmPrompt(Some(req1)));
+        let t0 = state
+            .confirm_received_at
+            .expect("confirm prompt arrival must record timestamp");
+        assert_eq!(state.confirm_remaining_secs(t0), Some(60));
+        assert_eq!(
+            state.confirm_remaining_secs(t0 + Duration::from_secs(1)),
+            Some(59)
+        );
+        assert_eq!(
+            state.poll_confirm_timeout(t0 + Duration::from_secs(59)),
+            None
+        );
+        assert!(state.pending_confirm.is_some());
+
+        // Reaching 60s automatically denies and logs the Chinese fail-safe message.
+        let timeout_action = state.poll_confirm_timeout(t0 + CONFIRM_FAILSAFE_TIMEOUT);
+        assert_eq!(
+            timeout_action,
+            Some(BarAction::ConfirmResponse {
+                command_id: "risk-1".into(),
+                approved: false,
+            })
+        );
+        assert!(state.pending_confirm.is_none());
+        assert!(state.confirm_received_at.is_none());
+        assert_eq!(
+            state.status_line,
+            "高危操作确认超时（60s），已自动安全拒绝"
+        );
+        assert!(state.logs.back().is_some_and(|entry| {
+            entry.kind == LogKind::Warning
+                && entry.text == "高危操作确认超时（60s），已自动安全拒绝"
+        }));
+
+        // New command_id refreshes confirm_received_at; manual response clears it.
+        let req2 = ConfirmRequest {
+            command_id: "risk-2".into(),
+            title: "提交订单？".into(),
+            detail: None,
+        };
+        state.apply_event(SessionEvent::ConfirmPrompt(Some(req2)));
+        assert!(state.confirm_received_at.is_some());
+        let old_ts = Instant::now() - Duration::from_secs(30);
+        state.confirm_received_at = Some(old_ts);
+        let req3 = ConfirmRequest {
+            command_id: "risk-3".into(),
+            title: "清空回收站？".into(),
+            detail: None,
+        };
+        state.apply_event(SessionEvent::ConfirmPrompt(Some(req3)));
+        assert!(
+            state
+                .confirm_received_at
+                .is_some_and(|ts| ts > old_ts),
+            "changing command_id must refresh confirm_received_at"
+        );
+        assert_eq!(
+            state.respond_confirm(true),
+            Some(BarAction::ConfirmResponse {
+                command_id: "risk-3".into(),
+                approved: true,
+            })
+        );
+        assert!(state.confirm_received_at.is_none());
+    }
+
+    #[test]
+    fn prompt_history_dedups_caps_at_50_and_navigates_with_arrow_keys() -> Result<()> {
+        let mut state = BarState::new(Options::parse_from([
+            "landdive",
+            "--bar",
+            "--provider",
+            "ollama",
+        ]));
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+
+        // Consecutive duplicates collapse while non-consecutive repeats remain.
+        for cmd in ["打开记事本", "打开记事本", "打开浏览器", "打开记事本"] {
+            state.prompt_draft = cmd.into();
+            assert_eq!(state.submit_prompt(), Some(BarAction::SendText(cmd.into())));
+        }
+        assert_eq!(
+            state.prompt_history,
+            vec!["打开记事本", "打开浏览器", "打开记事本"]
+        );
+
+        // Save in-progress draft when navigating older, restore on ArrowDown past newest.
+        state.prompt_draft = "草稿内容".into();
+        assert!(state.navigate_prompt_history(true));
+        assert_eq!(state.prompt_draft, "打开记事本");
+        assert!(state.navigate_prompt_history(true));
+        assert_eq!(state.prompt_draft, "打开浏览器");
+        assert!(state.navigate_prompt_history(true));
+        assert_eq!(state.prompt_draft, "打开记事本");
+        assert!(!state.navigate_prompt_history(true));
+        assert!(state.navigate_prompt_history(false));
+        assert_eq!(state.prompt_draft, "打开浏览器");
+        assert!(state.navigate_prompt_history(false));
+        assert_eq!(state.prompt_draft, "打开记事本");
+        assert!(state.navigate_prompt_history(false));
+        assert_eq!(state.prompt_draft, "草稿内容");
+        assert!(!state.navigate_prompt_history(false));
+
+        // Cap at MAX_PROMPT_HISTORY (50).
+        for i in 0..(MAX_PROMPT_HISTORY + 10) {
+            state.record_prompt_history(&format!("cmd-{i}"));
+        }
+        assert_eq!(state.prompt_history.len(), MAX_PROMPT_HISTORY);
+        assert_eq!(state.prompt_history.first().map(String::as_str), Some("cmd-10"));
+        assert_eq!(
+            state.prompt_history.last().map(String::as_str),
+            Some("cmd-59")
+        );
+
+        // Verify egui prompt_field handles ArrowUp/ArrowDown when focused.
+        let opts = Options::parse_from(["landdive", "--bar", "--provider", "ollama"]);
+        let ctx = egui::Context::default();
+        let logo = ctx.load_texture(
+            "wordmark",
+            load_wordmark(BarTheme::Dark)?,
+            Default::default(),
+        );
+        let (tx, mut actions) = mpsc::unbounded_channel();
+        let mut app = BarApp::new(
+            opts,
+            logo.clone(),
+            logo.clone(),
+            logo,
+            tx,
+            mpsc::unbounded_channel().1,
+            Arc::default(),
+            None,
+            None,
+            TrayHandle::disabled(),
+        );
+        configure_visuals(&ctx, &app.palette);
+        app.state.connection = ConnectionState::Connected;
+        app.state.record_prompt_history("第一条指令");
+        app.state.record_prompt_history("第二条指令");
+        while actions.try_recv().is_ok() {}
+
+        let run_prompt = |app: &mut BarApp, events: Vec<egui::Event>, request_focus: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(420.0, 80.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let resp = app.prompt_field(ui, "输入指令…", false);
+                if request_focus {
+                    resp.request_focus();
+                }
+            });
+            output.textures_delta.clear();
+        };
+
+        run_prompt(&mut app, vec![], true);
+        run_prompt(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        );
+        assert_eq!(app.state.prompt_draft, "第二条指令");
+        run_prompt(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        );
+        assert_eq!(app.state.prompt_draft, "第一条指令");
+        run_prompt(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        );
+        assert_eq!(app.state.prompt_draft, "第二条指令");
+        Ok(())
+    }
+
+    #[test]
+    fn tray_clear_overlay_and_set_agent_mode_save_and_sync_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("landdive").join("config.toml");
+        let opts = Options::parse_from([
+            "landdive",
+            "--bar",
+            "--mode",
+            "windows",
+            "--provider",
+            "ollama",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        let mut state = BarState::new(opts);
+        assert_eq!(state.tray_state().agent_mode, AgentMode::Drive);
+
+        // Tray ClearOverlay dispatches BarAction::ClearOverlay without dropping an active session.
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        let clear_effect = state.handle_tray_command(TrayCommand::ClearOverlay);
+        assert_eq!(clear_effect.action, Some(BarAction::ClearOverlay));
+        assert_eq!(state.connection, ConnectionState::Connected);
+
+        // Tray SetAgentMode updates settings, persists config.toml, emits ApplyConfig, and syncs TrayState.
+        let guide_effect = state.handle_tray_command(TrayCommand::SetAgentMode(AgentMode::Guide));
+        assert!(matches!(
+            guide_effect.action,
+            Some(BarAction::ApplyConfig(_))
+        ));
+        assert_eq!(state.settings.llm.agent_mode, AgentMode::Guide);
+        assert_eq!(state.active_llm_config().agent_mode, AgentMode::Guide);
+        assert_eq!(state.tray_state().agent_mode, AgentMode::Guide);
+
+        let dry_effect = state.handle_tray_command(TrayCommand::SetAgentMode(AgentMode::DryRun));
+        assert!(matches!(dry_effect.action, Some(BarAction::ApplyConfig(_))));
+        assert_eq!(state.settings.llm.agent_mode, AgentMode::DryRun);
+        assert_eq!(state.active_llm_config().agent_mode, AgentMode::DryRun);
+        assert_eq!(state.tray_state().agent_mode, AgentMode::DryRun);
+
+        let persisted = ConfigFile::load_from_path(&config_path)?;
+        assert_eq!(
+            persisted.llm.map(|llm| llm.agent_mode),
+            Some(AgentMode::DryRun)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn history_pane_opens_loads_and_reruns_selected_goal() -> Result<()> {
+        let mut state = BarState::new(Options::parse_from([
+            "landdive",
+            "--bar",
+            "--provider",
+            "ollama",
+        ]));
+        assert_eq!(state.pane, None);
+        assert!(!state.history_loaded);
+
+        state.open_history_pane();
+        assert_eq!(state.pane, Some(BarPane::History));
+        assert!(state.history_loaded);
+
+        // Inject synthetic task records and verify rerun launches a Connect action with that goal.
+        state.history_records = vec![TaskRecord {
+            timestamp_unix: 1_700_000_123,
+            goal: "打开设置并检查更新".into(),
+            model: "qwen2.5-vl".into(),
+            mode: "Drive".into(),
+            outcome: TaskOutcome::Completed,
+            steps: 4,
+            input_tokens: 1200,
+            output_tokens: 300,
+            estimated_cost_usd: 0.0042,
+            duration_ms: 8500,
+            summary: "已打开系统设置窗口".into(),
+        }];
+        let action = state.rerun_history_goal(&state.history_records[0].goal.clone());
+        assert!(matches!(
+            action,
+            Some(BarAction::Connect {
+                prompt: Some(ref p),
+                ..
+            }) if p == "打开设置并检查更新"
+        ));
+        assert_eq!(
+            state.prompt_history.last().map(String::as_str),
+            Some("打开设置并检查更新")
+        );
+
+        // Render history drawer and collapsed clear button in headless egui to guarantee no panics.
+        let opts = Options::parse_from(["landdive", "--bar", "--provider", "ollama"]);
+        let ctx = egui::Context::default();
+        let logo = ctx.load_texture(
+            "wordmark",
+            load_wordmark(BarTheme::Dark)?,
+            Default::default(),
+        );
+        let (tx, _actions) = mpsc::unbounded_channel();
+        let mut app = BarApp::new(
+            opts,
+            logo.clone(),
+            logo.clone(),
+            logo,
+            tx,
+            mpsc::unbounded_channel().1,
+            Arc::default(),
+            None,
+            None,
+            TrayHandle::disabled(),
+        );
+        configure_visuals(&ctx, &app.palette);
+        app.state.history_loaded = true;
+        app.state.history_records = state.history_records.clone();
+        app.state.pane = Some(BarPane::History);
+        app.state.expanded = true;
+        app.state.live_overlay = Some(true);
+        let now = Instant::now();
+        let mut expanded_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(720.0, 520.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                app.expanded_ui(ui, &ctx, now);
+            },
+        );
+        expanded_out.textures_delta.clear();
+        app.state.expanded = false;
+        let mut collapsed_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(480.0, 120.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                app.collapsed_ui(ui, &ctx, now);
+            },
+        );
+        collapsed_out.textures_delta.clear();
+        Ok(())
+    }
+
+    #[test]
+    fn skills_pane_opens_saves_from_task_filters_and_executes_with_mode_sync() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("landdive").join("config.toml");
+        let skills_path = dir.path().join("landdive").join("skills.json");
+        let opts = Options::parse_from([
+            "landdive",
+            "--bar",
+            "--mode",
+            "windows",
+            "--provider",
+            "ollama",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        let mut state = BarState::new(opts);
+        assert_eq!(state.pane, None);
+        assert!(!state.skills_loaded);
+
+        state.open_skills_pane();
+        assert_eq!(state.pane, Some(BarPane::Skills));
+        assert!(state.skills_loaded);
+        assert!(state.skills_records.len() >= 6);
+
+        // 关键词与标签匹配、模式解析校验。
+        assert_eq!(history_skills::parse_skill_mode("Dry-run"), Some(AgentMode::DryRun));
+        assert_eq!(history_skills::parse_skill_mode("guide"), Some(AgentMode::Guide));
+        assert_eq!(
+            history_skills::parse_skill_tags("办公, 自动化，办公;效率"),
+            vec!["办公".to_owned(), "自动化".to_owned(), "效率".to_owned()]
+        );
+        let first_builtin = state.skills_records.last().unwrap().clone();
+        assert!(history_skills::skill_matches_query(&first_builtin, &first_builtin.name));
+        assert!(!history_skills::skill_matches_query(&first_builtin, "不存在的关键词xyz999"));
+
+        // 从任务历史一键存为自定义技能。
+        let saved_skill = state.save_task_as_skill_in_path(
+            &skills_path,
+            "打开 Excel 整理季度汇总表",
+            "Dry-run",
+        )?;
+        assert!(!saved_skill.builtin);
+        assert_eq!(saved_skill.mode, "dry-run");
+        assert!(state.status_line.contains("已存为自定义技能"));
+        assert!(state.skills_records.iter().any(|s| s.id == saved_skill.id));
+
+        // 一键执行技能：未受策略锁定时自动切换模式，并启动任务。
+        assert_eq!(state.settings.llm.agent_mode, AgentMode::Drive);
+        let actions = state.execute_skill(&saved_skill);
+        assert_eq!(state.settings.llm.agent_mode, AgentMode::DryRun);
+        assert!(actions.iter().any(|a| matches!(a, BarAction::ApplyConfig(_))));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            BarAction::Connect {
+                prompt: Some(p),
+                ..
+            } if p == "打开 Excel 整理季度汇总表"
+        )));
+
+        // 无头 egui 渲染技能库抽屉（含新建表单展开）与任务历史抽屉，确保零 panic。
+        let ui_opts = Options::parse_from(["landdive", "--bar", "--provider", "ollama"]);
+        let ctx = egui::Context::default();
+        let logo = ctx.load_texture(
+            "wordmark-skills",
+            load_wordmark(BarTheme::Dark)?,
+            Default::default(),
+        );
+        let (tx, _actions) = mpsc::unbounded_channel();
+        let mut app = BarApp::new(
+            ui_opts,
+            logo.clone(),
+            logo.clone(),
+            logo,
+            tx,
+            mpsc::unbounded_channel().1,
+            Arc::default(),
+            None,
+            None,
+            TrayHandle::disabled(),
+        );
+        configure_visuals(&ctx, &app.palette);
+        app.state.skills_loaded = true;
+        app.state.skills_records = state.skills_records.clone();
+        app.state.skill_creator.open = true;
+        app.state.skill_filter = "Excel".into();
+        app.state.pane = Some(BarPane::Skills);
+        app.state.expanded = true;
+        let now = Instant::now();
+        let mut skills_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(760.0, 560.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                app.expanded_ui(ui, &ctx, now);
+            },
+        );
+        skills_out.textures_delta.clear();
+        Ok(())
+    }
+
+    #[test]
+    fn enterprise_policy_locks_confirm_and_agent_mode_and_renders_banner() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("landdive").join("config.toml");
+        let opts = Options::parse_from([
+            "landdive",
+            "--bar",
+            "--mode",
+            "windows",
+            "--provider",
+            "ollama",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        let mut state = BarState::new(opts);
+        state.settings.llm.confirm_dangerous = false;
+        state.settings.llm.agent_mode = AgentMode::Drive;
+
+        let policy = EnterprisePolicy {
+            allowed_base_url_hosts: vec!["api.corp.internal".into()],
+            force_confirm_dangerous: true,
+            force_agent_mode: Some(AgentMode::Guide),
+            audit_log_enabled: true,
+            ..Default::default()
+        };
+        assert!(policy.is_active());
+        assert!(!policy.summary_lines().is_empty());
+
+        state.apply_enterprise_policy(policy.clone());
+        assert!(state.settings.llm.confirm_dangerous);
+        assert_eq!(state.settings.llm.agent_mode, AgentMode::Guide);
+        assert!(state.active_llm_config().confirm_dangerous);
+        assert_eq!(state.active_llm_config().agent_mode, AgentMode::Guide);
+
+        // 策略锁定后循环切换、直接切换及托盘切换模式均保持锁定态。
+        assert_eq!(state.cycle_agent_mode(), AgentMode::Guide);
+        assert!(state.set_agent_mode(AgentMode::Drive).is_none());
+        assert_eq!(state.settings.llm.agent_mode, AgentMode::Guide);
+        let tray_effect = state.handle_tray_command(TrayCommand::SetAgentMode(AgentMode::DryRun));
+        assert!(tray_effect.action.is_none());
+        assert_eq!(state.settings.llm.agent_mode, AgentMode::Guide);
+
+        // 执行推荐 Drive 模式的技能时，不突破策略锁定，仍保持 Guide 模式运行。
+        let drive_skill = VisualSkill {
+            id: "test-drive".into(),
+            name: "测试驱动技能".into(),
+            description: "测试策略锁定".into(),
+            prompt: "打开计算器".into(),
+            mode: "drive".into(),
+            tags: vec![],
+            builtin: false,
+            verified: false,
+            signature: None,
+            updated_at_unix: 0,
+        };
+        let actions = state.execute_skill(&drive_skill);
+        assert_eq!(state.settings.llm.agent_mode, AgentMode::Guide);
+        assert!(actions.iter().any(|a| matches!(a, BarAction::Connect { .. })));
+
+        // 无头 egui 渲染设置页（模型页与常规页），验证企业策略横幅与禁用锁无 panic。
+        let ui_opts = Options::parse_from(["landdive", "--bar", "--provider", "ollama"]);
+        let ctx = egui::Context::default();
+        let logo = ctx.load_texture(
+            "wordmark-policy",
+            load_wordmark(BarTheme::Light)?,
+            Default::default(),
+        );
+        let (tx, _actions) = mpsc::unbounded_channel();
+        let mut app = BarApp::new(
+            ui_opts,
+            logo.clone(),
+            logo.clone(),
+            logo,
+            tx,
+            mpsc::unbounded_channel().1,
+            Arc::default(),
+            None,
+            None,
+            TrayHandle::disabled(),
+        );
+        configure_visuals(&ctx, &app.palette);
+        app.state.apply_enterprise_policy(policy);
+        app.state.expanded = true;
+        app.state.pane = Some(BarPane::Settings);
+        app.state.settings.tab = SettingsTab::Llm;
+        let now = Instant::now();
+        let mut llm_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(760.0, 560.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                app.expanded_ui(ui, &ctx, now);
+            },
+        );
+        llm_out.textures_delta.clear();
+        app.state.settings.tab = SettingsTab::General;
+        let mut gen_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(760.0, 560.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                app.expanded_ui(ui, &ctx, now);
+            },
+        );
+        gen_out.textures_delta.clear();
+        Ok(())
+    }
+
+    #[test]
+    fn ink_ttl_secs_and_global_hotkey_round_trip_and_sync_overlay_ttl() -> Result<()> {
+        let _ttl_guard = crate::overlay::INK_TTL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_ttl = crate::overlay::default_ink_ttl_secs();
+        crate::overlay::set_default_ink_ttl_secs(0);
+
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("landdive").join("config.toml");
+        let opts = Options::parse_from([
+            "landdive",
+            "--bar",
+            "--mode",
+            "windows",
+            "--provider",
+            "ollama",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        let mut state = BarState::new(opts);
+        assert_eq!(state.settings.ink_ttl_secs, 0);
+        assert!(state.settings.global_hotkey);
+
+        state.settings.ink_ttl_secs = 10;
+        state.settings.global_hotkey = false;
+        let saved = state.settings.save_now().expect("save ttl & hotkey config");
+        assert_eq!(saved.ink_ttl_secs, Some(10));
+        assert_eq!(saved.global_hotkey, Some(false));
+
+        let reloaded_cfg = ConfigFile::load_from_path(&config_path)?;
+        assert_eq!(reloaded_cfg.ink_ttl_secs, Some(10));
+        assert_eq!(reloaded_cfg.global_hotkey, Some(false));
+
+        let action = state.apply_saved_config(&saved);
+        assert!(matches!(action, BarAction::ApplyConfig(_)));
+        assert_eq!(crate::overlay::default_ink_ttl_secs(), 10);
+
+        // 重载到新的 SettingsEditor 往返一致。
+        let mut editor = SettingsEditor::from_options(&Options::parse_from([
+            "landdive",
+            "--bar",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]));
+        editor.reload_from_path(Some(config_path.clone()));
+        assert_eq!(editor.ink_ttl_secs, 10);
+        assert!(!editor.global_hotkey);
+
+        // 切回常驻 0 秒并同步覆盖层原子 TTL。
+        state.settings.ink_ttl_secs = 0;
+        let cleared = state.settings.save_now().expect("save cleared ttl");
+        state.apply_saved_config(&cleared);
+        assert_eq!(crate::overlay::default_ink_ttl_secs(), 0);
+
+        crate::overlay::set_default_ink_ttl_secs(prev_ttl);
+        Ok(())
+    }
+
+    fn test_bar_app(
+        ctx: &egui::Context,
+        opts: Options,
+    ) -> (BarApp, mpsc::UnboundedReceiver<BarAction>) {
+        let logo = ctx.load_texture(
+            "wordmark",
+            load_wordmark(BarTheme::Dark).expect("load dark wordmark"),
+            Default::default(),
+        );
+        let mark = ctx.load_texture(
+            "mark",
+            load_png(brand::ICON).expect("load icon"),
+            Default::default(),
+        );
+        let (tx, actions) = mpsc::unbounded_channel();
+        let app = BarApp::new(
+            opts,
+            logo.clone(),
+            logo,
+            mark,
+            tx,
+            mpsc::unbounded_channel().1,
+            Arc::default(),
+            None,
+            None,
+            TrayHandle::disabled(),
+        );
+        (app, actions)
+    }
+
+    #[test]
+    fn mic_smoother_stays_idle_during_wake_standby_with_mic_off() {
+        let opts = Options::parse_from(["landdive", "--bar", "--no-mic"]);
+        let ctx = egui::Context::default();
+        let (mut app, _rx) = test_bar_app(&ctx, opts);
+        let t0 = Instant::now();
+        app.state.wake_word = true;
+        app.state.wake_ready = true;
+        app.state.mic_level = 0.6;
+        // Wake-word standby with mic off for the next session draws no wave and must not animate.
+        assert!(app.state.mic_listening());
+        assert!(!app.state.mic_on());
+        assert!(!app.state.mic_wave_active());
+        assert!(!app.step_mic_smoother(t0));
+
+        // Turning mic on while wake-word is listening animates the wave.
+        app.state.mic = true;
+        assert!(app.state.mic_wave_active());
+        assert!(app.step_mic_smoother(t0 + Duration::from_millis(33)));
+
+        // During a live session, muting resets animation and unmuting resumes it.
+        app.state.connection = ConnectionState::Connected;
+        app.state.live_mic = Some(false);
+        assert!(!app.state.mic_wave_active());
+        assert!(!app.step_mic_smoother(t0 + Duration::from_millis(66)));
+        app.state.live_mic = Some(true);
+        assert!(app.state.mic_wave_active());
+        assert!(app.step_mic_smoother(t0 + Duration::from_millis(99)));
+    }
+
+    #[test]
+    fn fit_size_retries_on_compositor_mismatch_up_to_limit() {
+        let opts = Options::parse_from(["landdive", "--bar"]);
+        let ctx = egui::Context::default();
+        let (mut app, _rx) = test_bar_app(&ctx, opts);
+        let target = Vec2::new(752.0, 180.0);
+        let stale = Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL);
+        let run_fit = |app: &mut BarApp, actual: Vec2, at: Instant| {
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .inner_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, actual));
+            let mut out = ctx.run_ui(input, |_| {
+                app.fit_size_at(&ctx, target.x, target.y, at);
+            });
+            out.textures_delta.clear();
+            let vp = out.viewport_output.get(&egui::ViewportId::ROOT);
+            let sent =
+                vp.is_some_and(|vp| vp.commands.contains(&ViewportCommand::InnerSize(target)));
+            let delay = vp.map_or(Duration::MAX, |vp| vp.repaint_delay);
+            (sent, delay)
+        };
+
+        let t0 = Instant::now();
+        // Initial size change sends InnerSize immediately.
+        assert!(run_fit(&mut app, stale, t0).0);
+        assert_eq!(app.resize_retries, 0);
+
+        // Before RESIZE_RETRY_DELAY elapses, no duplicate resize is sent. The first follow-up
+        // frame drains the viewport command's immediate repaint; the next frame's repaint_delay
+        // reflects only the remaining time before the retry deadline.
+        assert!(!run_fit(&mut app, stale, t0 + Duration::from_millis(50)).0);
+        let (sent, delay) = run_fit(&mut app, stale, t0 + Duration::from_millis(80));
+        assert!(!sent);
+        assert_eq!(
+            delay,
+            RESIZE_RETRY_DELAY - Duration::from_millis(80),
+            "expected repaint delay to match remaining 120ms, got {delay:?}"
+        );
+        assert_eq!(app.resize_retries, 0);
+
+        // Retries fire up to MAX_RESIZE_RETRIES times while the compositor disagrees.
+        for attempt in 1..=MAX_RESIZE_RETRIES {
+            let ts = t0 + RESIZE_RETRY_DELAY * u32::from(attempt);
+            assert!(run_fit(&mut app, stale, ts).0);
+            assert_eq!(app.resize_retries, attempt);
+        }
+
+        // Once the cap is reached, stop retrying.
+        assert!(
+            !run_fit(
+                &mut app,
+                stale,
+                t0 + RESIZE_RETRY_DELAY * (u32::from(MAX_RESIZE_RETRIES) + 1)
+            )
+            .0
+        );
+
+        // When the compositor catches up, retry counter resets cleanly.
+        assert!(
+            !run_fit(
+                &mut app,
+                target,
+                t0 + RESIZE_RETRY_DELAY * (u32::from(MAX_RESIZE_RETRIES) + 2)
+            )
+            .0
+        );
+        assert_eq!(app.resize_retries, 0);
+    }
+
+    #[test]
+    fn settings_editor_persists_llm_tuning_and_task_memory_and_renders_tabs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("landdive").join("config.toml");
+        let opts = Options::parse_from([
+            "landdive",
+            "--bar",
+            "--mode",
+            "windows",
+            "--provider",
+            "ollama",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        let mut state = BarState::new(opts);
+        assert!(!state.settings.task_memory);
+        assert!(!state.base_opts.task_memory_enabled());
+        assert!(state.settings.llm.reasoning_effort.is_empty());
+        assert!(state.settings.llm.service_tier.is_empty());
+
+        state.settings.task_memory = true;
+        state.settings.llm.reasoning_effort = "xhigh".into();
+        state.settings.llm.service_tier = "fast".into();
+        let saved = state
+            .settings
+            .save_now()
+            .expect("save llm tuning & task_memory");
+        assert_eq!(saved.task_memory, Some(true));
+        let saved_llm = saved.llm.as_ref().expect("saved llm config");
+        assert_eq!(saved_llm.reasoning_effort, "xhigh");
+        assert_eq!(saved_llm.service_tier, "fast");
+
+        let reloaded = ConfigFile::load_from_path(&config_path)?;
+        assert_eq!(reloaded.task_memory, Some(true));
+        assert_eq!(
+            reloaded.llm.as_ref().map(|l| l.reasoning_effort.as_str()),
+            Some("xhigh")
+        );
+        assert_eq!(
+            reloaded.llm.as_ref().map(|l| l.service_tier.as_str()),
+            Some("fast")
+        );
+
+        let action = state.apply_saved_config(&saved);
+        assert!(matches!(action, BarAction::ApplyConfig(_)));
+        assert!(state.base_opts.task_memory_enabled());
+        let active_llm = state.base_opts.llm_config();
+        assert_eq!(active_llm.effective_reasoning_effort(), Some("xhigh"));
+        assert_eq!(active_llm.request_service_tier(), Some("priority"));
+
+        let mut editor = SettingsEditor::from_options(&Options::parse_from([
+            "landdive",
+            "--bar",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]));
+        editor.reload_from_path(Some(config_path.clone()));
+        assert!(editor.task_memory);
+        assert_eq!(editor.llm.reasoning_effort, "xhigh");
+        assert_eq!(editor.llm.service_tier, "fast");
+
+        // Render both SettingsTab::Llm and SettingsTab::General to ensure zero layout/borrow panics.
+        let ctx = egui::Context::default();
+        let mut ui_opts = Options::parse_from([
+            "landdive",
+            "--bar",
+            "--mode",
+            "windows",
+            "--provider",
+            "ollama",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        ui_opts.apply_config(&reloaded);
+        let (mut app, _rx) = test_bar_app(&ctx, ui_opts);
+        configure_visuals(&ctx, &app.palette);
+        app.state.expanded = true;
+        app.state.pane = Some(BarPane::Settings);
+        let now = Instant::now();
+        for tab in [SettingsTab::Llm, SettingsTab::General] {
+            app.state.settings.tab = tab;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(760.0, 560.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.expanded_ui(ui, &ctx, now);
+                },
+            );
+            out.textures_delta.clear();
+        }
+
+        // Turning task_memory back off syncs cleanly to base_opts.
+        state.settings.task_memory = false;
+        let disabled = state
+            .settings
+            .save_now()
+            .expect("save disabled task_memory");
+        state.apply_saved_config(&disabled);
+        assert!(!state.base_opts.task_memory_enabled());
+        Ok(())
+    }
+
+    #[test]
+    fn ios_bar_views_persist_settings_and_gate_overlay_controls() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut opts = Options::parse_from(["landdive", "--bar", "--mode", "ios", "--no-mic"]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let config_path = opts.save_config_path()?;
+        let mut state = BarState::new(opts);
+        assert!(state.overlay);
+        assert_eq!(state.settings.ios_view, IosView::Window);
+        assert!(!state.can_test_overlay());
+
+        // Switching iOS display mode to Text and setting WDA URL persists to config.toml.
+        state.settings.ios_wda_url = "http://127.0.0.1:8100".into();
+        state.settings.ios_view = IosView::Text;
+        let saved = state.settings.save_now().expect("save ios_view = text");
+        assert_eq!(saved.ios_wda_url.as_deref(), Some("http://127.0.0.1:8100"));
+        assert_eq!(saved.ios_view, Some(IosView::Text));
+        state.apply_saved_config(&saved);
+        assert!(state.session_options(None).ios_text_only());
+        let on_disk = ConfigFile::load_from_path(&config_path)?;
+        assert_eq!(on_disk.ios_wda_url.as_deref(), Some("http://127.0.0.1:8100"));
+        assert_eq!(on_disk.ios_view, Some(IosView::Text));
+
+        // Text-only sessions keep LiveOverlay absent and forward replies to status and logs.
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.apply_bar_event(BarEvent::LiveOverlay(None));
+        assert!(!state.can_test_overlay());
+        assert_eq!(state.toggle_overlay_visibility(), None);
+        state.apply_event(SessionEvent::Reply("Battery is at 82%.".into()));
+        assert_eq!(state.status_line, "Battery is at 82%.");
+        assert!(state.logs.iter().any(|e| e.text == "Battery is at 82%."));
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+
+        // Switching back to Window persists and enables Hide ink + Test overlay when connected.
+        state.settings.ios_view = IosView::Window;
+        let saved = state.settings.save_now().expect("save ios_view = window");
+        assert_eq!(saved.ios_view, Some(IosView::Window));
+        state.apply_saved_config(&saved);
+        assert!(!state.session_options(None).ios_text_only());
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.apply_bar_event(BarEvent::LiveOverlay(Some(true)));
+        assert!(state.can_test_overlay());
+        assert_eq!(
+            state.toggle_overlay_visibility(),
+            Some(BarAction::SetOverlayVisible(false))
+        );
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+
+        // Saving bar defaults in iOS mode persists the Overlay toggle (unlike Android).
+        state.overlay = false;
+        let saved = state.save_bar_defaults().expect("save ios bar defaults");
+        assert_eq!(saved.overlay, Some(false));
+
+        // Render SettingsTab::General in iOS mode to verify zero layout/borrow panics.
+        let ctx = egui::Context::default();
+        let mut ui_opts = Options::parse_from([
+            "landdive",
+            "--bar",
+            "--mode",
+            "ios",
+            "--no-mic",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        ui_opts.apply_config(&on_disk);
+        let (mut app, _rx) = test_bar_app(&ctx, ui_opts);
+        configure_visuals(&ctx, &app.palette);
+        app.state.expanded = true;
+        app.state.pane = Some(BarPane::Settings);
+        app.state.settings.tab = SettingsTab::General;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(760.0, 560.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                app.expanded_ui(ui, &ctx, Instant::now());
+            },
+        );
+        out.textures_delta.clear();
+
+        // Explicit --ios-view CLI flag keeps precedence over config.toml and is surfaced.
+        let mut cli =
+            Options::parse_from(["landdive", "--bar", "--mode", "ios", "--ios-view", "text"]);
+        cli.load_session_config_in(Some(dir.path()))?;
+        assert_eq!(cli.ios_view(), IosView::Text);
+        assert!(cli.cli_config_override_flags().contains(&"--ios-view"));
+        Ok(())
     }
 }

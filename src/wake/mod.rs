@@ -1,10 +1,26 @@
 //! Local always-listening wake-word and stop-word controller for hands-free control.
+//!
+//! Full offline ONNX keyword spotting (`tract-onnx`, `rustfft`, `bzip2-rs`, `tar`) is gated
+//! behind the optional Cargo feature `wake-word` so the default Windows desktop build stays
+//! minimal and fast to compile.
+
+/// Human-readable status notice emitted when wake-word mode is requested on a standard slim
+/// build compiled without `--features wake-word`.
+pub const WAKE_WORD_DISABLED_NOTICE: &str =
+    "标准轻量版未编译本地唤醒词，可用 --features wake-word 启用";
+
+#[cfg(feature = "wake-word")]
 mod audio;
+#[cfg(feature = "wake-word")]
 mod bpe;
+#[cfg(feature = "wake-word")]
 mod fbank;
+#[cfg(feature = "wake-word")]
 mod kws;
+#[cfg(feature = "wake-word")]
 pub mod model;
 
+#[cfg(feature = "wake-word")]
 use std::{
     sync::{
         Arc,
@@ -13,10 +29,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "wake-word")]
 use anyhow::{Context, Result};
+#[cfg(feature = "wake-word")]
 use tokio::sync::mpsc;
+#[cfg(feature = "wake-word")]
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "wake-word")]
 use crate::{
     backend::Backend,
     options::{Options, WakeConfig},
@@ -24,11 +44,15 @@ use crate::{
     session::{ConnectionState, ControlCommand, SessionEvent},
 };
 
+#[cfg(feature = "wake-word")]
 pub use audio::{Chime, play_chime};
+#[cfg(feature = "wake-word")]
 pub use kws::{Detection, KeywordSpotter, WakeKind, WakePhase};
 
+#[cfg(feature = "wake-word")]
 const TRIGGER_COOLDOWN: Duration = Duration::from_millis(1_500);
 
+#[cfg(feature = "wake-word")]
 #[derive(Clone, Debug)]
 pub enum WakeEvent {
     Status(String),
@@ -38,12 +62,14 @@ pub enum WakeEvent {
     Error(String),
 }
 
+#[cfg(feature = "wake-word")]
 pub struct WakeHandle {
     phase: Arc<AtomicU8>,
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
 
+#[cfg(feature = "wake-word")]
 fn encode_phase(phase: WakePhase) -> u8 {
     match phase {
         WakePhase::Standby => 0,
@@ -51,6 +77,7 @@ fn encode_phase(phase: WakePhase) -> u8 {
     }
 }
 
+#[cfg(feature = "wake-word")]
 fn decode_phase(value: u8) -> WakePhase {
     if value == 0 {
         WakePhase::Standby
@@ -59,6 +86,7 @@ fn decode_phase(value: u8) -> WakePhase {
     }
 }
 
+#[cfg(feature = "wake-word")]
 impl WakeHandle {
     pub fn start(
         config: WakeConfig,
@@ -96,6 +124,7 @@ impl WakeHandle {
     }
 }
 
+#[cfg(feature = "wake-word")]
 async fn run_listener(
     config: WakeConfig,
     mic_device: Option<String>,
@@ -239,10 +268,11 @@ async fn run_listener(
     inference_res
 }
 
-/// Run headless always-listening mode (`freefall --mode linux --wake-word`):
+/// Run headless always-listening mode (`landdive --mode windows --wake-word`):
 /// stays in local-only standby until a start phrase is spoken, runs a live
 /// `--mic` session until a stop phrase, model `computer.hangup`, timeout, or
 /// `Ctrl+C`, then returns to standby cleanly.
+#[cfg(feature = "wake-word")]
 pub async fn run_headless(opts: Options) -> Result<()> {
     let wake_cfg = opts.wake_config();
     wake_cfg.validate()?;
@@ -393,4 +423,172 @@ pub async fn run_headless(opts: Options) -> Result<()> {
     }
     wake.stop().await;
     result
+}
+
+// ---------------------------------------------------------------------------
+// Slim build compatibility stubs (`#[cfg(not(feature = "wake-word"))]`)
+// ---------------------------------------------------------------------------
+
+#[cfg(not(feature = "wake-word"))]
+mod stub {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use anyhow::{Result, bail};
+    use tokio::sync::mpsc;
+
+    use crate::options::{Options, WakeConfig};
+
+    use super::WAKE_WORD_DISABLED_NOTICE;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Chime {
+        Wake,
+        Ready,
+        Stop,
+    }
+
+    pub fn play_chime(_chime: Chime, _speaker_device: Option<String>) {}
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum WakePhase {
+        Standby,
+        Active,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum WakeKind {
+        Start,
+        Stop,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Detection {
+        pub kind: WakeKind,
+        pub phrase: String,
+        pub score: f32,
+    }
+
+    #[derive(Clone, Debug)]
+    pub enum WakeEvent {
+        Status(String),
+        Listening,
+        MicLevel(f32),
+        Triggered(Detection),
+        Error(String),
+    }
+
+    pub struct WakeHandle {
+        phase: AtomicU8,
+    }
+
+    fn encode_phase(phase: WakePhase) -> u8 {
+        match phase {
+            WakePhase::Standby => 0,
+            WakePhase::Active => 1,
+        }
+    }
+
+    fn decode_phase(value: u8) -> WakePhase {
+        if value == 0 {
+            WakePhase::Standby
+        } else {
+            WakePhase::Active
+        }
+    }
+
+    impl WakeHandle {
+        pub fn start(
+            _config: WakeConfig,
+            _mic_device: Option<String>,
+            initial_phase: WakePhase,
+            events: mpsc::UnboundedSender<WakeEvent>,
+        ) -> Self {
+            let _ = events.send(WakeEvent::Status(WAKE_WORD_DISABLED_NOTICE.to_owned()));
+            Self {
+                phase: AtomicU8::new(encode_phase(initial_phase)),
+            }
+        }
+
+        pub fn set_phase(&self, phase: WakePhase) {
+            self.phase.store(encode_phase(phase), Ordering::Relaxed);
+        }
+
+        pub fn phase(&self) -> WakePhase {
+            decode_phase(self.phase.load(Ordering::Relaxed))
+        }
+
+        pub async fn stop(self) {}
+    }
+
+    pub async fn run_headless(_opts: Options) -> Result<()> {
+        eprintln!("[WAKE] {WAKE_WORD_DISABLED_NOTICE}");
+        bail!("{WAKE_WORD_DISABLED_NOTICE}");
+    }
+}
+
+#[cfg(not(feature = "wake-word"))]
+pub use stub::{Chime, Detection, WakeEvent, WakeHandle, WakeKind, WakePhase, play_chime, run_headless};
+
+#[cfg(not(feature = "wake-word"))]
+pub mod model {
+    //! Lightweight metadata stub when compiled without `--features wake-word`.
+    use std::path::{Path, PathBuf};
+
+    use anyhow::Result;
+
+    pub const MODEL_DIR_NAME: &str = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01";
+
+    #[derive(Clone, Debug)]
+    pub struct ModelFiles {
+        pub dir: PathBuf,
+        pub encoder: PathBuf,
+        pub decoder: PathBuf,
+        pub joiner: PathBuf,
+        pub bpe_model: PathBuf,
+    }
+
+    pub fn resolve_cached(_configured: Option<&Path>) -> Result<Option<ModelFiles>> {
+        Ok(None)
+    }
+}
+
+#[cfg(all(test, not(feature = "wake-word")))]
+mod slim_tests {
+    use super::*;
+    use clap::Parser;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn slim_wake_handle_reports_disabled_notice_gracefully() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = WakeHandle::start(
+            crate::options::WakeConfig::default(),
+            None,
+            WakePhase::Standby,
+            tx,
+        );
+        assert_eq!(handle.phase(), WakePhase::Standby);
+        handle.set_phase(WakePhase::Active);
+        assert_eq!(handle.phase(), WakePhase::Active);
+
+        let ev = rx.recv().await.expect("expected status event");
+        match ev {
+            WakeEvent::Status(msg) => {
+                assert_eq!(msg, WAKE_WORD_DISABLED_NOTICE);
+                assert!(msg.contains("--features wake-word"));
+            }
+            other => panic!("expected WakeEvent::Status, got {other:?}"),
+        }
+
+        play_chime(Chime::Wake, None);
+        handle.stop().await;
+    }
+
+    #[tokio::test]
+    async fn slim_wake_headless_and_model_stub_are_safe() {
+        assert!(model::resolve_cached(None).unwrap().is_none());
+        let opts = crate::options::Options::parse_from(["landdive"]);
+        let err = run_headless(opts).await.unwrap_err();
+        assert!(err.to_string().contains("--features wake-word"));
+    }
 }

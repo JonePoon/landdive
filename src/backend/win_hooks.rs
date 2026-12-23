@@ -14,6 +14,56 @@ pub const VK_ESCAPE: u32 = 0x1B;
 /// Default window within which two consecutive physical Esc presses trigger a stop.
 pub const DEFAULT_DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(750);
 
+/// Maximum duration before a missed `WM_KEYUP` for Escape automatically unlocks so key-repeat
+/// suppression can never permanently wedge emergency stop.
+pub const ESC_HOLD_RESET_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Stateful low-level hook tracker combining `DoubleEscDetector` with auto-expiring key-down
+/// tracking (`esc_down_at`) so a missed `WM_KEYUP` (e.g. UAC transition or hook drop) never
+/// permanently locks out double-Esc emergency stop.
+#[derive(Clone, Debug, Default)]
+pub struct EscHookTracker {
+    detector: DoubleEscDetector,
+    esc_down_at: Option<Instant>,
+}
+
+impl EscHookTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn on_key_up(&mut self, vk_code: u32, injected: bool) {
+        if !injected && vk_code == VK_ESCAPE {
+            self.esc_down_at = None;
+        }
+    }
+
+    /// Process a physical or injected key-down event. Returns `true` when double-Esc triggers.
+    pub fn on_key_down(&mut self, vk_code: u32, injected: bool, now: Instant) -> bool {
+        if injected {
+            return false;
+        }
+        if vk_code == VK_ESCAPE {
+            // Auto-reset if a prior WM_KEYUP was missed and more than 1.5s have elapsed.
+            if self
+                .esc_down_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= ESC_HOLD_RESET_TIMEOUT)
+            {
+                self.esc_down_at = None;
+            }
+            if self.esc_down_at.is_none() {
+                self.esc_down_at = Some(now);
+                return self.detector.record_key(VK_ESCAPE, false, now);
+            }
+            return false;
+        }
+        // Any other physical key also clears a stale `esc_down_at` latch and resets sequence.
+        self.esc_down_at = None;
+        self.detector.reset();
+        false
+    }
+}
+
 /// Pure state machine detecting two consecutive physical `VK_ESCAPE` presses
 /// within a configurable window (default 750ms).
 #[derive(Clone, Debug)]
@@ -80,6 +130,8 @@ pub struct GlobalEscStop {
     #[cfg(windows)]
     thread_id: u32,
     #[cfg(windows)]
+    done_rx: Option<std::sync::mpsc::Receiver<()>>,
+    #[cfg(windows)]
     join: Option<std::thread::JoinHandle<()>>,
     #[cfg(not(windows))]
     _tx: watch::Sender<bool>,
@@ -106,7 +158,7 @@ impl GlobalEscStop {
 #[cfg(windows)]
 impl Drop for GlobalEscStop {
     fn drop(&mut self) {
-        win_impl::stop(self.thread_id, self.join.take());
+        win_impl::stop(self.thread_id, self.done_rx.take(), self.join.take());
     }
 }
 
@@ -133,11 +185,10 @@ mod win_impl {
         },
     };
 
-    use super::{DoubleEscDetector, GlobalEscStop, VK_ESCAPE};
+    use super::{EscHookTracker, GlobalEscStop};
 
     struct HookState {
-        detector: DoubleEscDetector,
-        esc_is_down: bool,
+        tracker: EscHookTracker,
         tx: watch::Sender<bool>,
     }
 
@@ -165,26 +216,12 @@ mod win_impl {
                     {
                         match msg {
                             WM_KEYUP | WM_SYSKEYUP => {
-                                if kb.vkCode == VK_ESCAPE {
-                                    state.esc_is_down = false;
-                                }
+                                state.tracker.on_key_up(kb.vkCode, false);
                             }
-                            WM_KEYDOWN | WM_SYSKEYDOWN => {
-                                if kb.vkCode == VK_ESCAPE {
-                                    // Ignore OS key-repeat while Escape is held down.
-                                    if !state.esc_is_down {
-                                        state.esc_is_down = true;
-                                        if state.detector.record_key(
-                                            kb.vkCode,
-                                            false,
-                                            Instant::now(),
-                                        ) {
-                                            let _ = state.tx.send(true);
-                                        }
-                                    }
-                                } else {
-                                    state.detector.reset();
-                                }
+                            WM_KEYDOWN | WM_SYSKEYDOWN
+                                if state.tracker.on_key_down(kb.vkCode, false, Instant::now()) =>
+                            {
+                                let _ = state.tx.send(true);
                             }
                             _ => {}
                         }
@@ -199,9 +236,10 @@ mod win_impl {
     pub(super) fn start() -> Result<(GlobalEscStop, watch::Receiver<bool>)> {
         let (watch_tx, watch_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32>>(1);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
 
         let join = thread::Builder::new()
-            .name("freefall-esc-hook".into())
+            .name("landdive-esc-hook".into())
             .spawn(move || {
                 // SAFETY: Win32 thread-local message queue and low-level hook lifecycle.
                 unsafe {
@@ -213,8 +251,7 @@ mod win_impl {
 
                     HOOK_STATE.with(|slot| {
                         *slot.borrow_mut() = Some(HookState {
-                            detector: DoubleEscDetector::new(),
-                            esc_is_down: false,
+                            tracker: EscHookTracker::new(),
                             tx: watch_tx,
                         });
                     });
@@ -226,6 +263,7 @@ mod win_impl {
                         HOOK_STATE.with(|slot| *slot.borrow_mut() = None);
                         let _ = ready_tx
                             .send(Err(anyhow!("SetWindowsHookExW(WH_KEYBOARD_LL) failed: {err}")));
+                        let _ = done_tx.send(());
                         return;
                     }
 
@@ -239,6 +277,7 @@ mod win_impl {
 
                     let _ = UnhookWindowsHookEx(hook);
                     HOOK_STATE.with(|slot| *slot.borrow_mut() = None);
+                    let _ = done_tx.send(());
                 }
             })
             .context("Failed to spawn Windows Esc hook thread")?;
@@ -250,27 +289,48 @@ mod win_impl {
         Ok((
             GlobalEscStop {
                 thread_id,
+                done_rx: Some(done_rx),
                 join: Some(join),
             },
             watch_rx,
         ))
     }
 
-    pub(super) fn stop(thread_id: u32, join: Option<JoinHandle<()>>) {
+    pub(super) fn stop(
+        thread_id: u32,
+        done_rx: Option<mpsc::Receiver<()>>,
+        join: Option<JoinHandle<()>>,
+    ) {
+        let mut posted = false;
         if thread_id != 0 {
             // SAFETY: posts WM_QUIT to our dedicated hook thread's message queue.
             unsafe {
                 for _ in 0..5 {
                     if PostThreadMessageW(thread_id, WM_QUIT, 0, 0) != 0 {
+                        posted = true;
                         break;
                     }
                     thread::sleep(Duration::from_millis(5));
                 }
             }
         }
-        if let Some(handle) = join
-            && handle.thread().id() != thread::current().id()
-        {
+        let Some(handle) = join else {
+            return;
+        };
+        if handle.thread().id() == thread::current().id() {
+            return;
+        }
+        // Never block indefinitely in Drop if PostThreadMessageW failed or the hook thread wedged.
+        let wait_budget = if posted {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(50)
+        };
+        let exited = match done_rx {
+            Some(rx) => rx.recv_timeout(wait_budget).is_ok(),
+            None => posted,
+        };
+        if exited {
             let _ = handle.join();
         }
     }
@@ -322,6 +382,32 @@ mod tests {
         assert!(!detector.record_key(VK_ESCAPE, false, t0 + Duration::from_millis(1000)));
         assert!(!detector.record_key(0x41 /* 'A' */, false, t0 + Duration::from_millis(1100)));
         assert!(!detector.record_key(VK_ESCAPE, false, t0 + Duration::from_millis(1200)));
+    }
+
+    #[test]
+    fn esc_hook_tracker_recovers_from_missed_keyup_after_timeout_or_other_key() {
+        let mut tracker = EscHookTracker::new();
+        let t0 = Instant::now();
+
+        // First press latches esc_down_at; OS key repeats within 1.5s do NOT false-trigger.
+        assert!(!tracker.on_key_down(VK_ESCAPE, false, t0));
+        assert!(!tracker.on_key_down(VK_ESCAPE, false, t0 + Duration::from_millis(100)));
+        assert!(!tracker.on_key_down(VK_ESCAPE, false, t0 + Duration::from_millis(300)));
+
+        // Simulate missed WM_KEYUP: after >1.5s, esc_down_at automatically clears so double-Esc works.
+        let t_after = t0 + ESC_HOLD_RESET_TIMEOUT + Duration::from_millis(10);
+        assert!(!tracker.on_key_down(VK_ESCAPE, false, t_after));
+        tracker.on_key_up(VK_ESCAPE, false);
+        assert!(tracker.on_key_down(VK_ESCAPE, false, t_after + Duration::from_millis(200)));
+
+        // Simulate missed WM_KEYUP again, followed by pressing another physical key ('A').
+        let t2 = t_after + Duration::from_secs(2);
+        assert!(!tracker.on_key_down(VK_ESCAPE, false, t2));
+        assert!(!tracker.on_key_down(0x41 /* 'A' */, false, t2 + Duration::from_millis(50)));
+        // Now esc_down_at is cleared; two subsequent Esc presses trigger cleanly.
+        assert!(!tracker.on_key_down(VK_ESCAPE, false, t2 + Duration::from_millis(100)));
+        tracker.on_key_up(VK_ESCAPE, false);
+        assert!(tracker.on_key_down(VK_ESCAPE, false, t2 + Duration::from_millis(300)));
     }
 
     #[test]

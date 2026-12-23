@@ -57,6 +57,7 @@ const FRAME: usize = 960;
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
+    pub report_voice: bool,
     pub mic: bool,
     pub system_audio: bool,
     pub play: bool,
@@ -68,6 +69,8 @@ pub struct Options {
 
 #[derive(Default)]
 pub struct Stats {
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+    report_voice: bool,
     sent: AtomicU64,
     received: AtomicU64,
     outgoing_peak: AtomicU64,
@@ -955,61 +958,118 @@ mod wasapi {
                             }
                         }
 
+                        #[allow(clippy::too_many_arguments)]
+                        fn build_output<T>(
+                            device: &cpal::Device,
+                            config: StreamConfig,
+                            buffer: Arc<StdMutex<PlaybackBuffer>>,
+                            heartbeat: ActivityHeartbeat,
+                            active_sent: Arc<AtomicBool>,
+                            ctrl_active: std_mpsc::Sender<SupervisorEvent>,
+                            generation: u64,
+                            err_fn: impl FnMut(cpal::Error) + Send + 'static,
+                        ) -> std::result::Result<cpal::Stream, cpal::Error>
+                        where
+                            T: SizedSample + FromSample<i16>,
+                        {
+                            device.build_output_stream(
+                                config,
+                                move |data: &mut [T], _| {
+                                    fill_output(
+                                        data,
+                                        &buffer,
+                                        &heartbeat,
+                                        &active_sent,
+                                        &ctrl_active,
+                                        generation,
+                                    );
+                                },
+                                err_fn,
+                                None,
+                            )
+                        }
+
                         let stream = match sample_format {
-                            SampleFormat::F32 => {
-                                let b = buffer_bg.clone();
-                                device.build_output_stream(
-                                    config,
-                                    move |data: &mut [f32], _| {
-                                        fill_output(
-                                            data,
-                                            &b,
-                                            &hb_cb,
-                                            &active_sent,
-                                            &ctrl_active,
-                                            generation,
-                                        );
-                                    },
-                                    err_fn,
-                                    None,
-                                )
-                            }
-                            SampleFormat::I16 => {
-                                let b = buffer_bg.clone();
-                                device.build_output_stream(
-                                    config,
-                                    move |data: &mut [i16], _| {
-                                        fill_output(
-                                            data,
-                                            &b,
-                                            &hb_cb,
-                                            &active_sent,
-                                            &ctrl_active,
-                                            generation,
-                                        );
-                                    },
-                                    err_fn,
-                                    None,
-                                )
-                            }
-                            SampleFormat::U16 => {
-                                let b = buffer_bg.clone();
-                                device.build_output_stream(
-                                    config,
-                                    move |data: &mut [u16], _| {
-                                        fill_output(
-                                            data,
-                                            &b,
-                                            &hb_cb,
-                                            &active_sent,
-                                            &ctrl_active,
-                                            generation,
-                                        );
-                                    },
-                                    err_fn,
-                                    None,
-                                )
-                            }
+                            SampleFormat::F32 => build_output::<f32>(
+                                &device,
+                                config,
+                                buffer_bg.clone(),
+                                hb_cb,
+                                active_sent,
+                                ctrl_active,
+                                generation,
+                                err_fn,
+                            ),
+                            SampleFormat::F64 => build_output::<f64>(
+                                &device,
+                                config,
+                                buffer_bg.clone(),
+                                hb_cb,
+                                active_sent,
+                                ctrl_active,
+                                generation,
+                                err_fn,
+                            ),
+                            SampleFormat::I16 => build_output::<i16>(
+                                &device,
+                                config,
+                                buffer_bg.clone(),
+                                hb_cb,
+                                active_sent,
+                                ctrl_active,
+                                generation,
+                                err_fn,
+                            ),
+                            SampleFormat::U16 => build_output::<u16>(
+                                &device,
+                                config,
+                                buffer_bg.clone(),
+                                hb_cb,
+                                active_sent,
+                                ctrl_active,
+                                generation,
+                                err_fn,
+                            ),
+                            SampleFormat::I24 => build_output::<cpal::I24>(
+                                &device,
+                                config,
+                                buffer_bg.clone(),
+                                hb_cb,
+                                active_sent,
+                                ctrl_active,
+                                generation,
+                                err_fn,
+                            ),
+                            SampleFormat::I32 => build_output::<i32>(
+                                &device,
+                                config,
+                                buffer_bg.clone(),
+                                hb_cb,
+                                active_sent,
+                                ctrl_active,
+                                generation,
+                                err_fn,
+                            ),
+                            SampleFormat::I64 => build_output::<i64>(
+                                &device,
+                                config,
+                                buffer_bg.clone(),
+                                hb_cb,
+                                active_sent,
+                                ctrl_active,
+                                generation,
+                                err_fn,
+                            ),
+                            SampleFormat::U8 => build_output::<u8>(
+                                &device,
+                                config,
+                                buffer_bg.clone(),
+                                hb_cb,
+                                active_sent,
+                                ctrl_active,
+                                generation,
+                                err_fn,
+                            ),
                             other => {
                                 return Err(OpenFailure {
                                     action: RecoveryAction::Reconnect,
@@ -1127,6 +1187,29 @@ mod wasapi {
                 let _ = handle.join();
             }
         }
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    #[ignore = "requires a Windows audio output device, sends silence only"]
+    async fn windows_speaker_smoke() -> Result<()> {
+        let cancel = CancellationToken::new();
+        let policy = BackoffPolicy {
+            max_retries: 0,
+            ..BackoffPolicy::RTC
+        };
+        let mut speaker = Speaker::open(None, policy, cancel.clone())?;
+        speaker.write(&[0; FRAME * 5])?;
+        // Opening can succeed while reconnecting. Require actual playback callbacks.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !speaker.buffer.lock().unwrap().queue.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("WASAPI did not consume queued silence")?;
+        cancel.cancel();
+        Ok(())
     }
 }
 
@@ -1318,9 +1401,68 @@ impl PulseCapture {
 
 #[cfg(any(target_os = "linux", windows))]
 #[derive(Default)]
-struct MicPriority {
+struct SpeechDetector {
     detector: earshot::Detector,
+    activity: VoiceActivity,
     samples: Vec<i16>,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+impl SpeechDetector {
+    fn detect(&mut self, pcm: &[i16], report: bool) -> bool {
+        // The detector takes 16 ms at 16 kHz. Keep the remainder between 20 ms Opus frames.
+        self.samples.extend(
+            pcm.as_chunks::<3>()
+                .0
+                .iter()
+                .map(|&[a, b, c]| ((i32::from(a) + i32::from(b) + i32::from(c)) / 3) as i16),
+        );
+        let mut speech = false;
+        while self.samples.len() >= earshot::FRAME_SIZE {
+            let voiced = self
+                .detector
+                .predict(&self.samples[..earshot::FRAME_SIZE])
+                .is_voice();
+            speech |= voiced;
+            if self.activity.push(report && voiced) {
+                send(json!({"kind":"voice_activity"}));
+            }
+            self.samples.drain(..earshot::FRAME_SIZE);
+        }
+        speech
+    }
+}
+
+// Require four consecutive 16 ms voiced frames. Only notify the parent
+// process once every 400 ms during continuous speech.
+#[cfg(any(target_os = "linux", windows))]
+#[derive(Default)]
+struct VoiceActivity {
+    voiced: u8,
+    cooldown: u8,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+impl VoiceActivity {
+    fn push(&mut self, voiced: bool) -> bool {
+        self.cooldown = self.cooldown.saturating_sub(1);
+        self.voiced = if voiced {
+            self.voiced.saturating_add(1)
+        } else {
+            0
+        };
+        if self.voiced >= 4 && self.cooldown == 0 {
+            self.cooldown = 25;
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[derive(Default)]
+struct MicPriority {
+    voice: SpeechDetector,
     preroll: std::collections::VecDeque<[i16; FRAME]>,
     hold: usize,
 }
@@ -1332,22 +1474,8 @@ impl MicPriority {
     const PREROLL_FRAMES: usize = 5;
     const HOLD_FRAMES: usize = 20;
 
-    fn select(&mut self, mic: [i16; FRAME], desktop: [i16; FRAME]) -> [i16; FRAME] {
-        // The detector takes 16 ms at 16 kHz. Keep the remainder between 20 ms Opus frames.
-        self.samples.extend(
-            mic.as_chunks::<3>()
-                .0
-                .iter()
-                .map(|&[a, b, c]| ((i32::from(a) + i32::from(b) + i32::from(c)) / 3) as i16),
-        );
-        let mut speech = false;
-        while self.samples.len() >= earshot::FRAME_SIZE {
-            speech |= self
-                .detector
-                .predict(&self.samples[..earshot::FRAME_SIZE])
-                .is_voice();
-            self.samples.drain(..earshot::FRAME_SIZE);
-        }
+    fn select(&mut self, mic: [i16; FRAME], desktop: [i16; FRAME], report: bool) -> [i16; FRAME] {
+        let speech = self.voice.detect(&mic, report);
         self.route(speech, mic, desktop)
     }
 
@@ -1523,6 +1651,10 @@ impl Source {
         #[cfg(not(any(target_os = "linux", windows)))]
         let mic_source = matches!(self, Self::Mic);
         let mut mic_meter = MicMeter::new();
+        // MicPriority already runs the detector before mixing in desktop audio.
+        #[cfg(any(target_os = "linux", windows))]
+        let mut voice =
+            (matches!(self, Self::Mic) && stats.report_voice).then(Box::<SpeechDetector>::default);
         loop {
             tokio::select! {
                 biased;
@@ -1555,7 +1687,9 @@ impl Source {
                     }
                     #[cfg(any(target_os = "linux", windows))]
                     if let Some((monitor, selector)) = &mut priority {
-                        pcm = selector.select(pcm, monitor.frame()?);
+                        pcm = selector.select(pcm, monitor.frame()?, stats.report_voice && !muted);
+                    } else if let Some(voice) = &mut voice {
+                        voice.detect(&pcm, !muted);
                     }
                 }
             }
@@ -1834,7 +1968,10 @@ impl Audio {
             sources: Source::open(options)?,
             mic_device: options.mic_device.clone(),
             sink: Arc::new(Mutex::new(Sink::open(options, cancel.clone())?)),
-            stats: Arc::default(),
+            stats: Arc::new(Stats {
+                report_voice: options.report_voice,
+                ..Default::default()
+            }),
             mic_muted: Arc::default(),
             cancel,
             tx: JoinSet::new(),
@@ -1866,6 +2003,8 @@ impl Audio {
                 let result: Result<()> = async {
                     let mut decoder = Decoder::new(48000, Channels::Mono)?;
                     let mut pcm = [0i16; 5760];
+                    #[cfg(any(target_os = "linux", windows))]
+                    let mut voice = stats.report_voice.then(Box::<SpeechDetector>::default);
                     loop {
                         let packet = tokio::select! {
                             biased;
@@ -1877,6 +2016,10 @@ impl Audio {
                         };
                         stats.received.fetch_add(1, Relaxed);
                         let samples = decoder.decode(&packet.payload, &mut pcm, false)?;
+                        #[cfg(any(target_os = "linux", windows))]
+                        if let Some(voice) = &mut voice {
+                            voice.detect(&pcm[..samples], true);
+                        }
                         stats
                             .incoming_peak
                             .fetch_max(peak(&pcm[..samples]), Relaxed);
@@ -2005,6 +2148,23 @@ mod tests {
     use super::*;
     use crate::rtc_api;
     use webrtc::api::setting_engine::SettingEngine;
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn idle_timeout_filters_short_bursts_and_throttles_continuous_speech() {
+        let mut activity = VoiceActivity::default();
+        for voiced in [true, true, true, false, true, true, true] {
+            assert!(!activity.push(voiced));
+        }
+        assert!(activity.push(true));
+        for _ in 0..24 {
+            assert!(!activity.push(true));
+        }
+        assert!(activity.push(true));
+        for _ in 0..100 {
+            assert!(!activity.push(false));
+        }
+    }
 
     async fn gather(
         pc: &RTCPeerConnection,
@@ -2368,7 +2528,7 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
         let mut selector = MicPriority::default();
         let desktop = [1234; FRAME];
         for _ in 0..10 {
-            assert_eq!(selector.select([0; FRAME], desktop), desktop);
+            assert_eq!(selector.select([0; FRAME], desktop, false), desktop);
         }
         let mic = [-456; FRAME];
         for _ in 0..MicPriority::PREROLL_FRAMES {
@@ -2671,10 +2831,13 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
         let desktop = [2000; FRAME];
 
         let _ = loop_tx.send(Ok(desktop));
-        assert_eq!(selector.select(mic_rx.frame()?, loop_rx.frame()?), desktop);
+        assert_eq!(
+            selector.select(mic_rx.frame()?, loop_rx.frame()?, false),
+            desktop
+        );
 
         assert_eq!(
-            selector.select(mic_rx.frame()?, loop_rx.frame()?),
+            selector.select(mic_rx.frame()?, loop_rx.frame()?, false),
             [0; FRAME]
         );
 
@@ -2682,7 +2845,7 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
         let _ = loop_tx.send(Ok(desktop));
         let mut mic_frame = mic_rx.frame()?;
         mic_frame.fill(0);
-        assert_eq!(selector.select(mic_frame, loop_rx.frame()?), desktop);
+        assert_eq!(selector.select(mic_frame, loop_rx.frame()?, false), desktop);
         Ok(())
     }
 

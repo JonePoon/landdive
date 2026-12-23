@@ -1,14 +1,19 @@
 //! Windows UI Automation (UIA) foreground window control perception.
 //!
-//! Reads a cached subtree of the foreground window (or the next visible
-//! non-self top-level window when Freefall itself is focused) in an isolated
-//! MTA COM worker thread with a hard timeout.
+//! Runs on a single persistent MTA COM thread (`landdive-uia`) with bounded
+//! single-flight dispatch, layered BFS traversal (`TreeScope_Children`), and
+//! hard node/depth/time budgets so heavyweight Electron/Chrome/Excel trees
+//! never stall the target app or leak worker threads.
 //!
 //! Privacy rule: any element whose `IsPassword` property is `true` — or cannot
-//! be read — is skipped along with its entire subtree, and `ValuePattern` is
-//! never queried.
+//! be read — or whose `Edit` metadata indicates a password field has its
+//! bounding rect recorded in `sensitive_rects` for downstream pixel masking
+//! and is skipped along with its entire subtree; `ValuePattern` is never queried.
 
+#[cfg(any(windows, test))]
 use std::collections::HashSet;
+#[cfg(test)]
+use std::collections::VecDeque;
 #[cfg(windows)]
 use std::time::Duration;
 
@@ -22,11 +27,33 @@ pub const MAX_PROMPT_BYTES: usize = 4000;
 #[cfg(windows)]
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(1500);
 
-/// Upper bounds for traversing the cached UIA tree in one snapshot.
+/// Upper bounds for layered BFS traversal of the UIA tree in one snapshot.
+const MAX_WALK_NODES: usize = 600;
+const MAX_WALK_DEPTH: usize = 16;
+
+/// Per-snapshot wall-clock budget for BFS expansion inside the UIA worker thread.
 #[cfg(windows)]
-const MAX_WALK_NODES: usize = 2500;
-#[cfg(windows)]
-const MAX_WALK_DEPTH: usize = 32;
+const WALK_TIME_BUDGET: Duration = Duration::from_millis(650);
+
+/// Process executable names (ASCII lowercase) treated as sensitive security /
+/// password manager applications whose screens must be masked or withheld.
+const SENSITIVE_PROCESS_NAMES: &[&str] = &[
+    "1password.exe",
+    "bitwarden.exe",
+    "keepass.exe",
+    "keepassxc.exe",
+    "enpass.exe",
+    "dashlane.exe",
+    "lastpass.exe",
+    "roboform.exe",
+];
+
+/// Returns `true` when `process_name` matches a known password manager or
+/// sensitive credential vault executable.
+pub fn is_sensitive_process(process_name: &str) -> bool {
+    let normalized = process_name.trim().to_ascii_lowercase();
+    SENSITIVE_PROCESS_NAMES.contains(&normalized.as_str())
+}
 
 /// Summary of a single visible UI control mapped to capture screen coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,38 +71,47 @@ pub struct UiElementSummary {
 }
 
 /// Snapshot of the foreground window and its key visible UI controls.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ForegroundUiSnapshot {
     pub window_title: String,
     pub process_name: String,
     pub elements: Vec<UiElementSummary>,
+    /// Sensitive rectangles `(left, top, right, bottom)` in target stream coordinates
+    /// (password controls or the entire target window for sensitive apps) to mask.
+    pub sensitive_rects: Vec<(i32, i32, i32, i32)>,
+    /// `true` when the target foreground process hits the sensitive password-manager blacklist.
+    pub is_sensitive_app: bool,
 }
 
-/// Capture a foreground UI Automation snapshot mapped to capture screen coordinates.
+/// Capture a foreground UI Automation snapshot using explicit physical capture dimensions.
 ///
-/// Returns `None` on non-Windows platforms, on timeout, when no non-self visible
-/// window exists, or if UI Automation fails to read the window.
+/// When `capture_width > 0 && capture_height > 0`, those exact physical dimensions
+/// are used for coordinate projection instead of heuristic monitor inference.
+/// Returns `None` on non-Windows platforms, when another snapshot is already in flight,
+/// on timeout, when no non-self visible window exists, or if UIA fails.
 #[cfg(windows)]
-pub async fn snapshot_foreground(
+pub async fn snapshot_foreground_with_capture(
     screen_width: u32,
     screen_height: u32,
     origin_x: i32,
     origin_y: i32,
+    capture_width: u32,
+    capture_height: u32,
     max_elements: usize,
 ) -> Option<ForegroundUiSnapshot> {
     if screen_width == 0 || screen_height == 0 {
         return None;
     }
-    let handle = tokio::task::spawn_blocking(move || {
-        win_impl::snapshot_blocking(
-            screen_width,
-            screen_height,
-            origin_x,
-            origin_y,
-            max_elements,
-        )
-    });
-    match tokio::time::timeout(SNAPSHOT_TIMEOUT, handle).await {
+    let rx = win_impl::dispatch_snapshot(win_impl::SnapshotRequestParams {
+        screen_width,
+        screen_height,
+        origin_x,
+        origin_y,
+        capture_width,
+        capture_height,
+        max_elements,
+    })?;
+    match tokio::time::timeout(SNAPSHOT_TIMEOUT, rx).await {
         Ok(Ok(snapshot)) => snapshot,
         Ok(Err(_)) | Err(_) => None,
     }
@@ -83,14 +119,40 @@ pub async fn snapshot_foreground(
 
 /// Non-Windows stub: UI Automation is only available on Windows.
 #[cfg(not(windows))]
-pub async fn snapshot_foreground(
+pub async fn snapshot_foreground_with_capture(
     _screen_width: u32,
     _screen_height: u32,
     _origin_x: i32,
     _origin_y: i32,
+    _capture_width: u32,
+    _capture_height: u32,
     _max_elements: usize,
 ) -> Option<ForegroundUiSnapshot> {
     None
+}
+
+/// Capture a foreground UI Automation snapshot mapped to capture screen coordinates.
+///
+/// Preserves the legacy 5-argument signature by delegating to
+/// [`snapshot_foreground_with_capture`] with `(0, 0)` capture dimensions so physical
+/// dimensions fall back to monitor inference.
+pub async fn snapshot_foreground(
+    screen_width: u32,
+    screen_height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    max_elements: usize,
+) -> Option<ForegroundUiSnapshot> {
+    snapshot_foreground_with_capture(
+        screen_width,
+        screen_height,
+        origin_x,
+        origin_y,
+        0,
+        0,
+        max_elements,
+    )
+    .await
 }
 
 /// Format a [`ForegroundUiSnapshot`] into a compact prompt section strictly bounded
@@ -215,8 +277,9 @@ fn sanitize_inline(raw: &str, max_chars: usize) -> String {
     cleaned.trim_end().to_owned()
 }
 
-/// Pure representation of a cached UIA node so filtering, privacy, and coordinate
-/// projection can be tested deterministically on any OS.
+/// Pure representation of a cached UIA node so filtering, privacy, BFS limits,
+/// and coordinate projection can be tested deterministically on any OS.
+#[cfg(test)]
 #[derive(Clone, Debug)]
 struct RawUiaNode {
     control_type_id: i32,
@@ -224,18 +287,59 @@ struct RawUiaNode {
     automation_id: String,
     enabled: bool,
     is_password: bool,
+    is_offscreen: bool,
     /// Bounding rectangle in physical virtual-desktop pixels: `(left, top, right, bottom)`.
     rect: (i32, i32, i32, i32),
     children: Vec<RawUiaNode>,
 }
 
+/// Lock-free single-flight admission gate so concurrent UIA snapshot requests never
+/// queue up behind a slow app or spawn extra worker threads.
+#[cfg(any(windows, test))]
+#[derive(Clone, Default)]
+struct SingleFlightGate {
+    in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(any(windows, test))]
+struct SingleFlightGuard {
+    in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(any(windows, test))]
+impl Drop for SingleFlightGuard {
+    fn drop(&mut self) {
+        self.in_flight
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(any(windows, test))]
+impl SingleFlightGate {
+    fn try_acquire(&self) -> Option<SingleFlightGuard> {
+        self.in_flight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()?;
+        Some(SingleFlightGuard {
+            in_flight: self.in_flight.clone(),
+        })
+    }
+}
+
 /// Map UIA `ControlTypeId` to `(label, is_interactive, allow_unnamed)`.
 /// Returns `None` for structural containers whose children should still be traversed.
+#[cfg(any(windows, test))]
 fn classify_control_type(id: i32) -> Option<(&'static str, bool, bool)> {
     match id {
         50000 => Some(("Button", true, false)),
         50031 => Some(("SplitButton", true, false)),
         50004 => Some(("Edit", true, true)),
+        50030 => Some(("Document", true, true)),
         50011 => Some(("MenuItem", true, false)),
         50019 => Some(("TabItem", true, false)),
         50005 => Some(("Hyperlink", true, false)),
@@ -251,7 +355,50 @@ fn classify_control_type(id: i32) -> Option<(&'static str, bool, bool)> {
     }
 }
 
+/// Detect whether an `Edit` control's name or AutomationId clearly identifies a
+/// password/passcode input even if a custom toolkit forgets to set `IsPassword`.
+#[cfg(any(windows, test))]
+fn looks_like_password_edit(control_type_id: i32, name: &str, automation_id: &str) -> bool {
+    if control_type_id != 50004 {
+        return false;
+    }
+    has_password_keyword(name) || has_password_keyword(automation_id)
+}
+
+#[cfg(any(windows, test))]
+fn has_password_keyword(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for needle in [
+        "password",
+        "passwd",
+        "passcode",
+        "passphrase",
+        "pincode",
+        "pin code",
+        "pin码",
+        "密码",
+        "口令",
+    ] {
+        if lower.contains(needle) {
+            return true;
+        }
+    }
+    // Check token boundaries for short abbreviations (`pwd`, `pin`) so words like
+    // "shipping" or "opinion" never trigger false positives.
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if matches!(token, "pwd" | "pin") || token.ends_with("pwd") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Capture coordinate space mapping physical virtual-desktop coordinates onto stream pixels.
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug)]
 struct CaptureViewport {
     origin_x: i32,
@@ -262,12 +409,14 @@ struct CaptureViewport {
     screen_h: u32,
 }
 
-/// Project a physical desktop rect `(left, top, right, bottom)` onto capture screen pixels.
-/// Returns `None` when outside the capture region or when visible width/height <= 2px.
-fn map_rect_to_screen(
+/// Project a physical desktop rect `(left, top, right, bottom)` onto target stream bounds
+/// `(left, top, right, bottom)`. Returns `None` when outside the capture region or when
+/// visible width/height <= 2px.
+#[cfg(any(windows, test))]
+fn map_rect_to_screen_bounds(
     rect: (i32, i32, i32, i32),
     vp: CaptureViewport,
-) -> Option<(i32, i32, i32, i32, i32, i32)> {
+) -> Option<(i32, i32, i32, i32)> {
     if vp.capture_w == 0 || vp.capture_h == 0 || vp.screen_w == 0 || vp.screen_h == 0 {
         return None;
     }
@@ -304,118 +453,215 @@ fn map_rect_to_screen(
     let cx1 = x1.clamp(0, max_x);
     let cy1 = y1.clamp(0, max_y);
 
-    let w = cx1 - cx0;
-    let h = cy1 - cy0;
-    if w <= 2 || h <= 2 {
+    if cx1 - cx0 <= 2 || cy1 - cy0 <= 2 {
         return None;
     }
+    Some((cx0, cy0, cx1, cy1))
+}
 
+/// Project a physical desktop rect `(left, top, right, bottom)` onto capture screen pixels.
+/// Returns `None` when outside the capture region or when visible width/height <= 2px.
+#[cfg(any(windows, test))]
+fn map_rect_to_screen(
+    rect: (i32, i32, i32, i32),
+    vp: CaptureViewport,
+) -> Option<(i32, i32, i32, i32, i32, i32)> {
+    let (cx0, cy0, cx1, cy1) = map_rect_to_screen_bounds(rect, vp)?;
+    let w = cx1 - cx0;
+    let h = cy1 - cy0;
+    let max_x = vp.screen_w as i32;
+    let max_y = vp.screen_h as i32;
     let center_x = (cx0 + w / 2).clamp(0, max_x.saturating_sub(1));
     let center_y = (cy0 + h / 2).clamp(0, max_y.saturating_sub(1));
     Some((cx0, cy0, w, h, center_x, center_y))
 }
 
-/// Filter, deduplicate, and project a raw UIA tree into prompt-ready elements.
-///
-/// Any password node (and its entire subtree) is discarded unconditionally.
-fn collect_elements(
-    root: &RawUiaNode,
+#[cfg(any(windows, test))]
+type SensitiveRect = (i32, i32, i32, i32);
+
+#[cfg(any(windows, test))]
+type CollectedElements = (Vec<UiElementSummary>, Vec<SensitiveRect>);
+
+#[cfg(any(windows, test))]
+struct ElementAccumulator {
     viewport: CaptureViewport,
-    max_elements: usize,
-) -> Vec<UiElementSummary> {
-    if max_elements == 0 {
-        return Vec::new();
+    seen: HashSet<(String, String, i32, i32)>,
+    seen_sensitive: HashSet<(i32, i32, i32, i32)>,
+    interactive: Vec<UiElementSummary>,
+    passive_text: Vec<UiElementSummary>,
+    sensitive_rects: Vec<(i32, i32, i32, i32)>,
+}
+
+#[cfg(any(windows, test))]
+impl ElementAccumulator {
+    fn new(viewport: CaptureViewport) -> Self {
+        Self {
+            viewport,
+            seen: HashSet::new(),
+            seen_sensitive: HashSet::new(),
+            interactive: Vec::new(),
+            passive_text: Vec::new(),
+            sensitive_rects: Vec::new(),
+        }
     }
 
-    struct Collector {
-        viewport: CaptureViewport,
-        seen: HashSet<(String, String, i32, i32)>,
-        interactive: Vec<UiElementSummary>,
-        passive_text: Vec<UiElementSummary>,
+    fn record_sensitive_rect(&mut self, rect: (i32, i32, i32, i32)) {
+        if let Some(bounds) = map_rect_to_screen_bounds(rect, self.viewport)
+            && self.seen_sensitive.insert(bounds)
+        {
+            self.sensitive_rects.push(bounds);
+        }
     }
 
-    impl Collector {
-        fn visit(&mut self, node: &RawUiaNode) {
-            // Strict privacy: never expose a password control or anything inside its subtree.
-            if node.is_password {
-                return;
+    fn record_visible_node(
+        &mut self,
+        control_type_id: i32,
+        raw_name: &str,
+        raw_automation_id: &str,
+        enabled: bool,
+        rect: (i32, i32, i32, i32),
+    ) {
+        if let Some((label, is_interactive, allow_unnamed)) = classify_control_type(control_type_id)
+            && let Some((x, y, w, h, center_x, center_y)) = map_rect_to_screen(rect, self.viewport)
+        {
+            let mut name = sanitize_inline(raw_name, 80);
+            if name.is_empty() && is_interactive {
+                name = sanitize_inline(raw_automation_id, 60);
             }
-
-            if let Some((label, is_interactive, allow_unnamed)) =
-                classify_control_type(node.control_type_id)
-                && let Some((x, y, w, h, center_x, center_y)) =
-                    map_rect_to_screen(node.rect, self.viewport)
-            {
-                let mut name = sanitize_inline(&node.name, 80);
-                if name.is_empty() && is_interactive {
-                    name = sanitize_inline(&node.automation_id, 60);
-                }
-                if !name.is_empty() || allow_unnamed {
-                    let dedup_key = (
-                        label.to_owned(),
-                        name.clone(),
-                        center_x / 4,
-                        center_y / 4,
-                    );
-                    if self.seen.insert(dedup_key) {
-                        let summary = UiElementSummary {
-                            index: 0,
-                            control_type: label.to_owned(),
-                            name,
-                            x,
-                            y,
-                            w,
-                            h,
-                            center_x,
-                            center_y,
-                            enabled: node.enabled,
-                        };
-                        if is_interactive {
-                            self.interactive.push(summary);
-                        } else {
-                            self.passive_text.push(summary);
-                        }
+            if !name.is_empty() || allow_unnamed {
+                let dedup_key = (label.to_owned(), name.clone(), center_x / 4, center_y / 4);
+                if self.seen.insert(dedup_key) {
+                    let summary = UiElementSummary {
+                        index: 0,
+                        control_type: label.to_owned(),
+                        name,
+                        x,
+                        y,
+                        w,
+                        h,
+                        center_x,
+                        center_y,
+                        enabled,
+                    };
+                    if is_interactive {
+                        self.interactive.push(summary);
+                    } else {
+                        self.passive_text.push(summary);
                     }
                 }
             }
+        }
+    }
 
+    fn finish(self, max_elements: usize) -> CollectedElements {
+        if max_elements == 0 {
+            return (Vec::new(), self.sensitive_rects);
+        }
+        // Prioritize interactive controls first, then fill remaining slots with visible Text nodes.
+        let mut result = Vec::with_capacity(
+            max_elements.min(self.interactive.len() + self.passive_text.len()),
+        );
+        for el in self.interactive.into_iter().take(max_elements) {
+            result.push(el);
+        }
+        if result.len() < max_elements {
+            let remaining = max_elements - result.len();
+            for el in self.passive_text.into_iter().take(remaining) {
+                result.push(el);
+            }
+        }
+        for (idx, el) in result.iter_mut().enumerate() {
+            el.index = idx + 1;
+        }
+        (result, self.sensitive_rects)
+    }
+}
+
+/// Filter, deduplicate, and project a raw UIA tree using bounded layered BFS.
+///
+/// Any password node (or password-like `Edit` control) records its projected
+/// bounding rect into `sensitive_rects` and discards its entire subtree.
+#[cfg(test)]
+fn collect_elements_and_sensitive_with_limits(
+    root: &RawUiaNode,
+    viewport: CaptureViewport,
+    max_elements: usize,
+    max_nodes: usize,
+    max_depth: usize,
+) -> CollectedElements {
+    let mut acc = ElementAccumulator::new(viewport);
+    let mut queue: VecDeque<(&RawUiaNode, usize)> = VecDeque::new();
+    queue.push_back((root, 0));
+    let mut visited = 0usize;
+
+    while let Some((node, depth)) = queue.pop_front() {
+        if visited >= max_nodes {
+            break;
+        }
+        visited += 1;
+
+        // Strict privacy: capture sensitive bounds for downstream pixel masking and
+        // never expose a password control or anything inside its subtree.
+        if node.is_password
+            || looks_like_password_edit(node.control_type_id, &node.name, &node.automation_id)
+        {
+            acc.record_sensitive_rect(node.rect);
+            continue;
+        }
+
+        // Skip offscreen ghost controls (never suppress the root window node itself).
+        if depth > 0 && node.is_offscreen {
+            continue;
+        }
+
+        acc.record_visible_node(
+            node.control_type_id,
+            &node.name,
+            &node.automation_id,
+            node.enabled,
+            node.rect,
+        );
+
+        if depth < max_depth {
             for child in &node.children {
-                self.visit(child);
+                if visited + queue.len() >= max_nodes {
+                    break;
+                }
+                queue.push_back((child, depth + 1));
             }
         }
     }
 
-    let mut collector = Collector {
-        viewport,
-        seen: HashSet::new(),
-        interactive: Vec::new(),
-        passive_text: Vec::new(),
-    };
-    collector.visit(root);
+    acc.finish(max_elements)
+}
 
-    // Prioritize interactive controls first, then fill remaining slots with visible Text nodes.
-    let mut result = Vec::with_capacity(max_elements.min(
-        collector.interactive.len() + collector.passive_text.len(),
-    ));
-    for el in collector.interactive.into_iter().take(max_elements) {
-        result.push(el);
-    }
-    if result.len() < max_elements {
-        let remaining = max_elements - result.len();
-        for el in collector.passive_text.into_iter().take(remaining) {
-            result.push(el);
-        }
-    }
-    for (idx, el) in result.iter_mut().enumerate() {
-        el.index = idx + 1;
-    }
-    result
+#[cfg(test)]
+fn collect_elements_and_sensitive(
+    root: &RawUiaNode,
+    viewport: CaptureViewport,
+    max_elements: usize,
+) -> CollectedElements {
+    collect_elements_and_sensitive_with_limits(
+        root,
+        viewport,
+        max_elements,
+        MAX_WALK_NODES,
+        MAX_WALK_DEPTH,
+    )
 }
 
 #[cfg(windows)]
 mod win_impl {
-    use std::{ffi::c_void, mem::size_of, path::Path};
+    use std::{
+        collections::VecDeque,
+        ffi::c_void,
+        mem::size_of,
+        path::Path,
+        sync::{OnceLock, mpsc},
+        time::Instant,
+    };
 
+    use tokio::sync::oneshot;
     use windows::{
         Win32::{
             Foundation::{
@@ -439,9 +685,11 @@ mod win_impl {
             },
             UI::{
                 Accessibility::{
-                    CUIAutomation, IUIAutomation, IUIAutomationElement, TreeScope_Subtree,
-                    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
-                    UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId,
+                    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
+                    IUIAutomationCondition, IUIAutomationElement, TreeScope_Children,
+                    TreeScope_Element, UIA_AutomationIdPropertyId,
+                    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+                    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
                     UIA_NamePropertyId, UIA_ProcessIdPropertyId,
                 },
                 WindowsAndMessaging::{
@@ -453,27 +701,54 @@ mod win_impl {
                 },
             },
         },
-        core::{BOOL, PWSTR},
+        core::{BOOL, Interface, PWSTR},
     };
 
     use super::{
-        CaptureViewport, ForegroundUiSnapshot, MAX_WALK_DEPTH, MAX_WALK_NODES, RawUiaNode,
-        collect_elements,
+        CaptureViewport, ElementAccumulator, ForegroundUiSnapshot, MAX_WALK_DEPTH, MAX_WALK_NODES,
+        SingleFlightGate, SingleFlightGuard, WALK_TIME_BUDGET, is_sensitive_process,
+        looks_like_password_edit, map_rect_to_screen_bounds,
     };
+
+    const UIA_CONNECTION_TIMEOUT_MS: u32 = 500;
+    const UIA_TRANSACTION_TIMEOUT_MS: u32 = 800;
+
+    pub(super) struct SnapshotRequestParams {
+        pub(super) screen_width: u32,
+        pub(super) screen_height: u32,
+        pub(super) origin_x: i32,
+        pub(super) origin_y: i32,
+        pub(super) capture_width: u32,
+        pub(super) capture_height: u32,
+        pub(super) max_elements: usize,
+    }
+
+    struct SnapshotRequest {
+        params: SnapshotRequestParams,
+        reply: oneshot::Sender<Option<ForegroundUiSnapshot>>,
+        _guard: SingleFlightGuard,
+    }
+
+    struct UiaWorker {
+        tx: mpsc::SyncSender<SnapshotRequest>,
+        gate: SingleFlightGate,
+    }
+
+    static UIA_WORKER: OnceLock<Option<UiaWorker>> = OnceLock::new();
 
     struct ComGuard(bool);
 
     impl Drop for ComGuard {
         fn drop(&mut self) {
             if self.0 {
-                // SAFETY: balances CoInitializeEx on this blocking worker thread.
+                // SAFETY: balances CoInitializeEx on this dedicated MTA thread.
                 unsafe { CoUninitialize() };
             }
         }
     }
 
     fn init_com_mta() -> Option<ComGuard> {
-        // SAFETY: called on a dedicated spawn_blocking thread.
+        // SAFETY: called once at startup of the dedicated `landdive-uia` thread.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr == S_OK || hr == S_FALSE {
             Some(ComGuard(true))
@@ -483,6 +758,61 @@ mod win_impl {
         } else {
             None
         }
+    }
+
+    fn create_uia_instance() -> Option<IUIAutomation> {
+        // SAFETY: COM is initialized on this dedicated thread; IUIAutomation stays confined here.
+        unsafe {
+            let uia: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
+                let _ = uia2.SetConnectionTimeout(UIA_CONNECTION_TIMEOUT_MS);
+                let _ = uia2.SetTransactionTimeout(UIA_TRANSACTION_TIMEOUT_MS);
+            }
+            Some(uia)
+        }
+    }
+
+    fn worker() -> Option<&'static UiaWorker> {
+        UIA_WORKER
+            .get_or_init(|| {
+                let (tx, rx) = mpsc::sync_channel::<SnapshotRequest>(1);
+                let spawned = std::thread::Builder::new()
+                    .name("landdive-uia".into())
+                    .spawn(move || {
+                        let Some(_com) = init_com_mta() else {
+                            return;
+                        };
+                        let mut uia = create_uia_instance();
+                        while let Ok(req) = rx.recv() {
+                            let snapshot = snapshot_on_worker(&mut uia, req.params);
+                            let _ = req.reply.send(snapshot);
+                        }
+                    });
+                match spawned {
+                    Ok(_) => Some(UiaWorker {
+                        tx,
+                        gate: SingleFlightGate::default(),
+                    }),
+                    Err(_) => None,
+                }
+            })
+            .as_ref()
+    }
+
+    pub(super) fn dispatch_snapshot(
+        params: SnapshotRequestParams,
+    ) -> Option<oneshot::Receiver<Option<ForegroundUiSnapshot>>> {
+        let worker = worker()?;
+        let guard = worker.gate.try_acquire()?;
+        let (reply, rx) = oneshot::channel();
+        let req = SnapshotRequest {
+            params,
+            reply,
+            _guard: guard,
+        };
+        worker.tx.try_send(req).ok()?;
+        Some(rx)
     }
 
     struct ProcessHandle(HANDLE);
@@ -653,12 +983,16 @@ mod win_impl {
     fn pick_target_window(self_pid: u32, capture_bounds: (i32, i32, i32, i32)) -> Option<HWND> {
         // SAFETY: Win32 query returning the current foreground window handle.
         let fg = unsafe { GetForegroundWindow() };
-        if is_usable_window(fg, self_pid) {
+        let fg_usable = is_usable_window(fg, self_pid);
+        if fg_usable
+            && window_rect(fg).is_some_and(|rect| rects_intersect(rect, capture_bounds))
+        {
             return Some(fg);
         }
 
-        // Foreground window belongs to Freefall (or is unusable): walk top-level windows
-        // in Z-order and pick the topmost non-self visible window.
+        // Foreground window belongs to Landdive, is unusable, or sits on a different
+        // monitor outside `capture_bounds`: walk top-level windows in Z-order and pick
+        // the topmost non-self visible window intersecting `capture_bounds`.
         unsafe extern "system" fn collect_hwnds(hwnd: HWND, lparam: LPARAM) -> BOOL {
             // SAFETY: lparam points to `Vec<HWND>` alive for the duration of EnumWindows.
             let list = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
@@ -676,10 +1010,10 @@ mod win_impl {
         }
         .is_err()
         {
-            return None;
+            return fg_usable.then_some(fg);
         }
 
-        let mut fallback: Option<HWND> = None;
+        let mut fallback: Option<HWND> = fg_usable.then_some(fg);
         for hwnd in hwnds {
             if !is_usable_window(hwnd, self_pid) {
                 continue;
@@ -702,10 +1036,6 @@ mod win_impl {
 
     /// Infer the physical pixel dimensions of the captured monitor/desktop matching
     /// `(origin_x, origin_y)` and aspect ratio of `(screen_width, screen_height)`.
-    ///
-    /// Freefall scales captured frames to `height = 720` (`Monitor::screen`), while UIA
-    /// reports physical pixels. Matching the monitor or virtual desktop preserves exact
-    /// coordinate alignment on 1080p/1440p/4K/HiDPI displays without changing the API.
     fn resolve_capture_dimensions(
         origin_x: i32,
         origin_y: i32,
@@ -760,86 +1090,122 @@ mod win_impl {
         (screen_width, screen_height)
     }
 
-    fn read_cached_tree(
-        el: &IUIAutomationElement,
-        depth: usize,
-        visited: &mut usize,
-    ) -> Option<RawUiaNode> {
-        if *visited >= MAX_WALK_NODES {
-            return None;
-        }
-        *visited += 1;
+    /// Controlled layered BFS walk using `TreeScope_Children` so huge DOM/spreadsheet
+    /// trees are bounded by `MAX_WALK_NODES`, `MAX_WALK_DEPTH`, and `WALK_TIME_BUDGET`.
+    fn walk_uia_bfs(
+        root: IUIAutomationElement,
+        filter: &IUIAutomationCondition,
+        elem_cache: &IUIAutomationCacheRequest,
+        viewport: CaptureViewport,
+        max_elements: usize,
+    ) -> super::CollectedElements {
+        let mut acc = ElementAccumulator::new(viewport);
+        let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
+        queue.push_back((root, 0));
+        let start = Instant::now();
+        let mut visited = 0usize;
 
-        // SAFETY: reads only cached properties prepared by ElementFromHandleBuildCache.
-        unsafe {
-            // Strict privacy: if IsPassword is true OR unreadable, skip node & entire subtree.
-            let is_password = el
-                .CachedIsPassword()
-                .map(|b| b.as_bool())
-                .unwrap_or(true);
-            if is_password {
-                return None;
+        while let Some((el, depth)) = queue.pop_front() {
+            if visited >= MAX_WALK_NODES || start.elapsed() >= WALK_TIME_BUDGET {
+                break;
             }
+            visited += 1;
 
-            let control_type_id = el.CachedControlType().map(|c| c.0).unwrap_or(0);
-            let name = el.CachedName().map(|s| s.to_string()).unwrap_or_default();
-            let automation_id = el
-                .CachedAutomationId()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            let enabled = el
-                .CachedIsEnabled()
-                .map(|b| b.as_bool())
-                .unwrap_or(false);
-            let r = el.CachedBoundingRectangle().unwrap_or_default();
-            // Touch CachedProcessId to confirm the cached property is available if needed.
-            let _pid = el.CachedProcessId().unwrap_or(0);
+            // SAFETY: reads only cached properties prepared on this dedicated MTA thread.
+            unsafe {
+                let rect = el
+                    .CachedBoundingRectangle()
+                    .map(|r| (r.left, r.top, r.right, r.bottom))
+                    .ok();
 
-            let mut children = Vec::new();
-            if depth < MAX_WALK_DEPTH
-                && *visited < MAX_WALK_NODES
-                && let Ok(arr) = el.GetCachedChildren()
-            {
-                let count = arr.Length().unwrap_or(0).max(0);
-                for i in 0..count {
-                    if *visited >= MAX_WALK_NODES {
-                        break;
+                // Strict privacy (fail-closed): if IsPassword is true OR unreadable,
+                // record its bounds for pixel masking and skip the node + entire subtree.
+                let is_password = el
+                    .CachedIsPassword()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(true);
+                if is_password {
+                    if let Some(r) = rect {
+                        acc.record_sensitive_rect(r);
                     }
-                    if let Ok(child_el) = arr.GetElement(i)
-                        && let Some(child_node) = read_cached_tree(&child_el, depth + 1, visited)
-                    {
-                        children.push(child_node);
+                    continue;
+                }
+
+                // Skip offscreen ghost controls (never suppress depth 0 root window).
+                let is_offscreen = el
+                    .CachedIsOffscreen()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                if depth > 0 && is_offscreen {
+                    continue;
+                }
+
+                let control_type_id = el.CachedControlType().map(|c| c.0).unwrap_or(0);
+                let name = el.CachedName().map(|s| s.to_string()).unwrap_or_default();
+                let automation_id = el
+                    .CachedAutomationId()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+
+                if looks_like_password_edit(control_type_id, &name, &automation_id) {
+                    if let Some(r) = rect {
+                        acc.record_sensitive_rect(r);
+                    }
+                    continue;
+                }
+
+                let enabled = el
+                    .CachedIsEnabled()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                let _pid = el.CachedProcessId().unwrap_or(0);
+
+                if let Some(r) = rect {
+                    acc.record_visible_node(control_type_id, &name, &automation_id, enabled, r);
+                }
+
+                if depth < MAX_WALK_DEPTH
+                    && visited + queue.len() < MAX_WALK_NODES
+                    && start.elapsed() < WALK_TIME_BUDGET
+                    && let Ok(arr) = el.FindAllBuildCache(TreeScope_Children, filter, elem_cache)
+                {
+                    let count = arr.Length().unwrap_or(0).max(0);
+                    for i in 0..count {
+                        if visited + queue.len() >= MAX_WALK_NODES
+                            || start.elapsed() >= WALK_TIME_BUDGET
+                        {
+                            break;
+                        }
+                        if let Ok(child_el) = arr.GetElement(i) {
+                            queue.push_back((child_el, depth + 1));
+                        }
                     }
                 }
             }
-
-            Some(RawUiaNode {
-                control_type_id,
-                name,
-                automation_id,
-                enabled,
-                is_password: false,
-                rect: (r.left, r.top, r.right, r.bottom),
-                children,
-            })
         }
+
+        acc.finish(max_elements)
     }
 
-    pub(super) fn snapshot_blocking(
-        screen_width: u32,
-        screen_height: u32,
-        origin_x: i32,
-        origin_y: i32,
-        max_elements: usize,
+    fn snapshot_on_worker(
+        uia_slot: &mut Option<IUIAutomation>,
+        params: SnapshotRequestParams,
     ) -> Option<ForegroundUiSnapshot> {
-        let _com = init_com_mta()?;
-        let (capture_w, capture_h) =
-            resolve_capture_dimensions(origin_x, origin_y, screen_width, screen_height);
+        let (capture_w, capture_h) = if params.capture_width > 0 && params.capture_height > 0 {
+            (params.capture_width, params.capture_height)
+        } else {
+            resolve_capture_dimensions(
+                params.origin_x,
+                params.origin_y,
+                params.screen_width,
+                params.screen_height,
+            )
+        };
         let capture_bounds = (
-            origin_x,
-            origin_y,
-            origin_x.saturating_add(capture_w as i32),
-            origin_y.saturating_add(capture_h as i32),
+            params.origin_x,
+            params.origin_y,
+            params.origin_x.saturating_add(capture_w as i32),
+            params.origin_y.saturating_add(capture_h as i32),
         );
 
         let self_pid = std::process::id();
@@ -848,46 +1214,82 @@ mod win_impl {
         let effective_pid = resolve_effective_pid(hwnd, host_pid);
         let title = window_title(hwnd);
         let proc_name = process_name_of(effective_pid);
+        let is_sensitive_app = is_sensitive_process(&proc_name);
 
-        // SAFETY: COM is initialized on this thread; all UIA objects stay confined to it.
-        let root_node = unsafe {
-            let uia: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-            let cache = uia.CreateCacheRequest().ok()?;
+        let viewport = CaptureViewport {
+            origin_x: params.origin_x,
+            origin_y: params.origin_y,
+            capture_w,
+            capture_h,
+            screen_w: params.screen_width,
+            screen_h: params.screen_height,
+        };
+
+        if is_sensitive_app {
+            let mut sensitive_rects = Vec::new();
+            if let Some(rc) = window_rect(hwnd)
+                && let Some(bounds) =
+                    map_rect_to_screen_bounds((rc.left, rc.top, rc.right, rc.bottom), viewport)
+            {
+                sensitive_rects.push(bounds);
+            } else {
+                sensitive_rects.push((
+                    0,
+                    0,
+                    params.screen_width as i32,
+                    params.screen_height as i32,
+                ));
+            }
+            return Some(ForegroundUiSnapshot {
+                window_title: title,
+                process_name: proc_name,
+                elements: Vec::new(),
+                sensitive_rects,
+                is_sensitive_app: true,
+            });
+        }
+
+        if uia_slot.is_none() {
+            *uia_slot = create_uia_instance();
+        }
+        let uia = uia_slot.as_ref()?;
+
+        // SAFETY: COM is initialized on this dedicated MTA thread; all UIA objects stay local.
+        let (elem_cache, filter) = unsafe {
+            let Ok(cache) = uia.CreateCacheRequest() else {
+                // Reset cached COM instance so the next snapshot can recover cleanly.
+                *uia_slot = None;
+                return None;
+            };
             for prop in [
                 UIA_NamePropertyId,
                 UIA_ControlTypePropertyId,
                 UIA_BoundingRectanglePropertyId,
                 UIA_IsEnabledPropertyId,
+                UIA_IsOffscreenPropertyId,
                 UIA_IsPasswordPropertyId,
                 UIA_AutomationIdPropertyId,
                 UIA_ProcessIdPropertyId,
             ] {
                 cache.AddProperty(prop).ok()?;
             }
-            cache.SetTreeScope(TreeScope_Subtree).ok()?;
+            cache.SetTreeScope(TreeScope_Element).ok()?;
             let filter = uia.ControlViewCondition().ok()?;
             cache.SetTreeFilter(&filter).ok()?;
-
-            let root = uia.ElementFromHandleBuildCache(hwnd, &cache).ok()?;
-            let mut visited = 0usize;
-            read_cached_tree(&root, 0, &mut visited)?
+            (cache, filter)
         };
 
-        let viewport = CaptureViewport {
-            origin_x,
-            origin_y,
-            capture_w,
-            capture_h,
-            screen_w: screen_width,
-            screen_h: screen_height,
-        };
-        let elements = collect_elements(&root_node, viewport, max_elements);
+        // SAFETY: valid HWND and cache request on the MTA worker thread.
+        let root = unsafe { uia.ElementFromHandleBuildCache(hwnd, &elem_cache).ok()? };
+        let (elements, sensitive_rects) =
+            walk_uia_bfs(root, &filter, &elem_cache, viewport, params.max_elements);
 
         Some(ForegroundUiSnapshot {
             window_title: title,
             process_name: proc_name,
             elements,
+            sensitive_rects,
+            is_sensitive_app: false,
         })
     }
 }
@@ -909,13 +1311,14 @@ mod tests {
             automation_id: String::new(),
             enabled: true,
             is_password,
+            is_offscreen: false,
             rect,
             children,
         }
     }
 
     #[test]
-    fn password_node_and_entire_subtree_are_strictly_excluded() {
+    fn password_node_and_entire_subtree_are_strictly_excluded_and_recorded_as_sensitive() {
         let secret_child = node(50000, "Reveal Secret", (100, 100, 220, 140), false, vec![]);
         let password_box = node(
             50004,
@@ -924,13 +1327,33 @@ mod tests {
             true,
             vec![secret_child],
         );
+        let named_pwd_edit = RawUiaNode {
+            control_type_id: 50004,
+            name: String::from("登录密码"),
+            automation_id: String::from("login_pwd"),
+            enabled: true,
+            is_password: false,
+            is_offscreen: false,
+            rect: (100, 220, 400, 260),
+            children: vec![node(50020, "leaked", (110, 225, 200, 250), false, vec![])],
+        };
+        let normal_edit = RawUiaNode {
+            control_type_id: 50004,
+            name: "Shipping Address".into(),
+            automation_id: "shipping_addr".into(),
+            enabled: true,
+            is_password: false,
+            is_offscreen: false,
+            rect: (100, 280, 400, 320),
+            children: vec![],
+        };
         let submit_btn = node(50000, "Sign In", (100, 160, 220, 200), false, vec![]);
         let root = node(
             50032,
             "Login Window",
             (0, 0, 800, 600),
             false,
-            vec![password_box, submit_btn],
+            vec![password_box, named_pwd_edit, normal_edit, submit_btn],
         );
 
         let viewport = CaptureViewport {
@@ -941,11 +1364,118 @@ mod tests {
             screen_w: 1280,
             screen_h: 720,
         };
-        let elements = collect_elements(&root, viewport, 80);
+        let (elements, sensitive_rects) = collect_elements_and_sensitive(&root, viewport, 80);
+        assert_eq!(elements.len(), 2);
+        assert_eq!(elements[0].control_type, "Edit");
+        assert_eq!(elements[0].name, "Shipping Address");
+        assert_eq!(elements[1].control_type, "Button");
+        assert_eq!(elements[1].name, "Sign In");
+        assert_eq!(
+            sensitive_rects,
+            vec![(100, 100, 400, 140), (100, 220, 400, 260)]
+        );
+    }
+
+    #[test]
+    fn offscreen_controls_are_skipped_and_document_control_is_supported() {
+        let offscreen_btn = RawUiaNode {
+            control_type_id: 50000,
+            name: "Hidden Ghost".into(),
+            automation_id: String::new(),
+            enabled: true,
+            is_password: false,
+            is_offscreen: true,
+            rect: (10, 10, 120, 40),
+            children: vec![node(50000, "Hidden Child", (15, 15, 100, 35), false, vec![])],
+        };
+        let rich_doc = node(50030, "飞书文档编辑区", (40, 80, 900, 600), false, vec![]);
+        let root = node(
+            50032,
+            "Feishu",
+            (0, 0, 1280, 720),
+            false,
+            vec![offscreen_btn, rich_doc],
+        );
+        let viewport = CaptureViewport {
+            origin_x: 0,
+            origin_y: 0,
+            capture_w: 1280,
+            capture_h: 720,
+            screen_w: 1280,
+            screen_h: 720,
+        };
+        let (elements, sensitive_rects) = collect_elements_and_sensitive(&root, viewport, 80);
+        assert!(sensitive_rects.is_empty());
         assert_eq!(elements.len(), 1);
-        assert_eq!(elements[0].control_type, "Button");
-        assert_eq!(elements[0].name, "Sign In");
-        assert_eq!(elements[0].index, 1);
+        assert_eq!(elements[0].control_type, "Document");
+        assert_eq!(elements[0].name, "飞书文档编辑区");
+    }
+
+    #[test]
+    fn bfs_walk_respects_node_and_depth_caps_and_prefers_shallow_controls() {
+        let deep_leaf = node(50000, "Too Deep", (10, 10, 100, 40), false, vec![]);
+        let level2 = node(50033, "Pane2", (0, 0, 400, 400), false, vec![deep_leaf]);
+        let level1 = node(50033, "Pane1", (0, 0, 400, 400), false, vec![level2]);
+        let shallow_btn = node(50000, "Top Toolbar", (200, 10, 320, 42), false, vec![]);
+        let root = node(
+            50032,
+            "Browser",
+            (0, 0, 800, 600),
+            false,
+            vec![level1, shallow_btn],
+        );
+        let viewport = CaptureViewport {
+            origin_x: 0,
+            origin_y: 0,
+            capture_w: 800,
+            capture_h: 600,
+            screen_w: 800,
+            screen_h: 600,
+        };
+
+        // Depth limit 2 excludes depth-3 `Too Deep`, keeping depth-1 `Top Toolbar`.
+        let (elements_depth, _) =
+            collect_elements_and_sensitive_with_limits(&root, viewport, 80, 600, 2);
+        assert_eq!(elements_depth.len(), 1);
+        assert_eq!(elements_depth[0].name, "Top Toolbar");
+
+        // Tight node limit 3 visits root, Pane1, and Top Toolbar before deeper descendants.
+        let (elements_nodes, _) =
+            collect_elements_and_sensitive_with_limits(&root, viewport, 80, 3, 16);
+        assert_eq!(elements_nodes.len(), 1);
+        assert_eq!(elements_nodes[0].name, "Top Toolbar");
+    }
+
+    #[test]
+    fn sensitive_process_blacklist_detects_password_managers_case_insensitively() {
+        for blocked in [
+            "1Password.exe",
+            "bitwarden.exe",
+            "KeePass.exe",
+            "KeePassXC.exe",
+            "ENPASS.EXE",
+            "Dashlane.exe",
+            "LastPass.exe",
+            "RoboForm.exe",
+        ] {
+            assert!(
+                is_sensitive_process(blocked),
+                "expected `{blocked}` to be classified as sensitive"
+            );
+        }
+        for safe in ["notepad.exe", "chrome.exe", "code.exe", ""] {
+            assert!(!is_sensitive_process(safe));
+        }
+    }
+
+    #[test]
+    fn single_flight_gate_drops_concurrent_requests_and_recovers_on_drop() {
+        let gate = SingleFlightGate::default();
+        let first = gate.try_acquire();
+        assert!(first.is_some());
+        assert!(gate.try_acquire().is_none());
+        drop(first);
+        assert!(gate.try_acquire().is_some());
     }
 
     #[test]
@@ -982,7 +1512,7 @@ mod tests {
             screen_w: 1280,
             screen_h: 720,
         };
-        let elements = collect_elements(&root, viewport, 80);
+        let (elements, _) = collect_elements_and_sensitive(&root, viewport, 80);
         assert_eq!(elements.len(), 1);
         let el = &elements[0];
         assert_eq!(el.name, "确认");
@@ -1021,7 +1551,7 @@ mod tests {
             screen_w: 800,
             screen_h: 600,
         };
-        let elements = collect_elements(&root, viewport, 4);
+        let (elements, _) = collect_elements_and_sensitive(&root, viewport, 4);
         assert_eq!(elements.len(), 4);
         assert_eq!(elements[0].control_type, "Button");
         assert_eq!(elements[1].control_type, "Button");
@@ -1050,6 +1580,8 @@ mod tests {
             window_title: "无标题 - 记事本".into(),
             process_name: "notepad.exe".into(),
             elements,
+            sensitive_rects: Vec::new(),
+            is_sensitive_app: false,
         };
 
         let formatted = format_for_prompt(&snapshot);
@@ -1066,12 +1598,22 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_foreground_completes_within_timeout_and_respects_bounds() {
-        if let Some(snap) = snapshot_foreground(1280, 720, 0, 0, 40).await {
+        for snap in [
+            snapshot_foreground(1280, 720, 0, 0, 40).await,
+            snapshot_foreground_with_capture(1280, 720, 0, 0, 1920, 1080, 40).await,
+        ]
+        .into_iter()
+        .flatten()
+        {
             assert!(snap.elements.len() <= 40);
             for el in &snap.elements {
                 assert!(el.w > 2 && el.h > 2);
                 assert!((0..1280).contains(&el.center_x));
                 assert!((0..720).contains(&el.center_y));
+            }
+            for &(l, t, r, b) in &snap.sensitive_rects {
+                assert!(r > l && b > t);
+                assert!(l >= 0 && t >= 0 && r <= 1280 && b <= 720);
             }
             let prompt = format_for_prompt(&snap);
             assert!(prompt.len() <= MAX_PROMPT_BYTES);

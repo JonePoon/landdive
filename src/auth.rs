@@ -2,7 +2,7 @@
 //! Codex fallback credential resolution, and secret redaction.
 use std::{
     env, fmt, fs,
-    io::Write,
+    io::{self, BufRead, Write},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex, OnceLock},
@@ -34,6 +34,10 @@ use uuid::Uuid;
 
 use crate::{options::executable, process::isolate_process_group};
 
+mod profiles;
+use profiles::TokenSlot;
+pub use profiles::{AccountEdit, Accounts, Profile};
+
 pub const ENV_ACCESS_TOKEN: &str = "FREEFALL_ACCESS_TOKEN";
 pub const ENV_ACCOUNT_ID: &str = "FREEFALL_ACCOUNT_ID";
 
@@ -49,8 +53,6 @@ const STATUS_APP_SERVER_TIMEOUT: Duration = Duration::from_secs(2);
 const BROWSER_LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const DEVICE_APPROVAL_WINDOW_SECS: u64 = 15 * 60;
 const REFRESH_MARGIN_SECS: u64 = 120;
-const CLIENT_VERSION: &str = "26.1213.1002518";
-const USER_AGENT: &str = "Skydive/1.0 (macOS) SkydiveEvents/1";
 
 static REFRESH_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
 
@@ -263,8 +265,7 @@ impl Credentials {
         redact_secrets(text, &[self.access_token.as_str()])
     }
 
-    /// Build a strict HTTPS-only, non-redirecting HTTP client with credential headers.
-    pub fn client(&self) -> Result<Client> {
+    fn client_headers(&self) -> Result<header::HeaderMap> {
         let token = self.access_token.trim();
         ensure!(!token.is_empty(), "Empty access token");
         let mut auth = header::HeaderValue::from_str(&format!("Bearer {token}"))
@@ -277,18 +278,28 @@ impl Credentials {
                 .map_err(|_| anyhow!("Account ID contains invalid HTTP header characters"))?;
             headers.insert("chatgpt-account-id", value);
         }
-        headers.insert(
-            "oai-client-version",
-            header::HeaderValue::from_static(CLIENT_VERSION),
-        );
+        // Omit `oai-client-version`: the service rejects values below a moving minimum.
         headers.insert(
             header::ACCEPT,
             header::HeaderValue::from_static("application/json"),
         );
+        let user_agent = format!(
+            "Landdive/{} ({}) SkydiveEvents/1",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS
+        );
+        headers.insert(
+            header::USER_AGENT,
+            header::HeaderValue::from_str(&user_agent)?,
+        );
+        Ok(headers)
+    }
+
+    /// Build a strict HTTPS-only, non-redirecting HTTP client with credential headers.
+    pub fn client(&self) -> Result<Client> {
         Client::builder()
             .https_only(true)
-            .default_headers(headers)
-            .user_agent(USER_AGENT)
+            .default_headers(self.client_headers()?)
             .redirect(Policy::none())
             .timeout(Duration::from_secs(20))
             .build()
@@ -493,22 +504,26 @@ pub fn freefall_auth_path() -> Option<PathBuf> {
     }
 }
 
-fn save_stored_tokens(path: &Path, tokens: &StoredTokens) -> Result<()> {
+fn auth_directory(path: &Path) -> Result<&Path> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let existed = parent.exists();
-    fs::create_dir_all(parent)
-        .with_context(|| format!("Creating auth directory {}", parent.display()))?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
-    if !existed && parent.file_name().is_some_and(|name| name == "freefall") {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    #[cfg(not(unix))]
-    let _ = existed;
+    builder
+        .create(parent)
+        .with_context(|| format!("Creating auth directory {}", parent.display()))?;
+    Ok(parent)
+}
 
+fn save_private_json(path: &Path, tokens: &impl Serialize) -> Result<()> {
+    let parent = auth_directory(path)?;
     let serialized = serde_json::to_string_pretty(tokens).context("Serializing auth tokens")?;
     let tmp = parent.join(format!(".auth.{}.tmp", Uuid::new_v4().simple()));
     let write_result = (|| -> Result<()> {
@@ -538,18 +553,32 @@ fn save_stored_tokens(path: &Path, tokens: &StoredTokens) -> Result<()> {
     write_result
 }
 
+#[cfg(test)]
+fn save_stored_tokens(path: &Path, tokens: &StoredTokens) -> Result<()> {
+    TokenSlot {
+        path,
+        profile: None,
+    }
+    .save_login(tokens, false)
+}
+
+#[cfg(test)]
 fn load_stored_tokens(path: &Path) -> Result<StoredTokens> {
-    let contents = fs::read_to_string(path)
-        .with_context(|| format!("Reading Freefall auth file {}", path.display()))?;
-    let mut stored: StoredTokens = serde_json::from_str(&contents)
-        .with_context(|| format!("Parsing Freefall auth file {}", path.display()))?;
+    TokenSlot {
+        path,
+        profile: None,
+    }
+    .load()?
+    .context("Missing default tokens")
+}
+
+fn normalize_tokens(mut stored: StoredTokens) -> Result<StoredTokens> {
     stored.access_token = stored.access_token.trim().to_owned();
     stored.id_token = stored.id_token.trim().to_owned();
     stored.refresh_token = stored.refresh_token.trim().to_owned();
     ensure!(
         !stored.access_token.is_empty(),
-        "Incomplete Freefall auth file ({})",
-        path.display()
+        "Incomplete Freefall auth file"
     );
     let claims = extract_jwt_claims(&stored.id_token, &stored.access_token);
     if stored
@@ -583,10 +612,18 @@ fn clear_stored_tokens_at(path: &Path) -> Result<bool> {
 
 /// Remove Freefall's own stored OAuth tokens without modifying Codex CLI credentials.
 pub fn sign_out() -> Result<bool> {
+    sign_out_for(&Accounts::load(None, false)?)
+}
+
+pub(crate) fn sign_out_for(accounts: &Accounts) -> Result<bool> {
     let Some(path) = freefall_auth_path() else {
         return Ok(false);
     };
-    clear_stored_tokens_at(&path)
+    TokenSlot {
+        path: &path,
+        profile: accounts.current.as_ref(),
+    }
+    .sign_out()
 }
 
 #[derive(Clone, Debug)]
@@ -636,6 +673,7 @@ struct AuthTokens {
 }
 
 struct ResolveEnv {
+    profile: Option<Profile>,
     access_token: Option<String>,
     account_id: Option<String>,
     freefall_auth_path: Option<PathBuf>,
@@ -648,10 +686,14 @@ struct ResolveEnv {
 }
 
 impl ResolveEnv {
-    fn from_process() -> Self {
+    fn from_process(accounts: &Accounts) -> Self {
+        let use_default = accounts.current.is_none();
         Self {
-            access_token: env::var(ENV_ACCESS_TOKEN).ok(),
-            account_id: env::var(ENV_ACCOUNT_ID).ok(),
+            profile: accounts.current.clone(),
+            access_token: use_default
+                .then(|| env::var(ENV_ACCESS_TOKEN).ok())
+                .flatten(),
+            account_id: use_default.then(|| env::var(ENV_ACCOUNT_ID).ok()).flatten(),
             freefall_auth_path: freefall_auth_path(),
             codex_home: env::var_os("CODEX_HOME")
                 .filter(|v| !v.is_empty())
@@ -660,7 +702,7 @@ impl ResolveEnv {
                 .filter(|v| !v.is_empty())
                 .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
                 .map(PathBuf::from),
-            codex_bin: executable("codex"),
+            codex_bin: use_default.then(|| executable("codex")).flatten(),
             app_server_timeout: APP_SERVER_TIMEOUT,
             oauth: OAuthConfig::default(),
             now_secs: None,
@@ -723,25 +765,53 @@ fn parse_auth_json_with_summary(
     Ok((creds, summary))
 }
 
-/// Resolve credentials using the cascade:
+pub(crate) fn default_sign_in_hint() -> String {
+    format!(
+        "Run `freefall --login` (or click Sign in in `freefall --bar`) to sign in with ChatGPT — Codex CLI is not required. You can also reuse `codex login` or set {ENV_ACCESS_TOKEN}."
+    )
+}
+
+pub(crate) fn profile_sign_in_hint(name: &str) -> String {
+    format!(
+        "Sign in to '{name}' under Settings → Account or run `freefall --login --account {name}`."
+    )
+}
+
+/// Named profiles only use their own native OAuth credentials.
+/// The Default profile uses the original credential order.
 /// 1. `FREEFALL_ACCESS_TOKEN` (with optional `FREEFALL_ACCOUNT_ID`)
 /// 2. Freefall's own stored OAuth tokens (`$XDG_STATE_HOME/freefall/auth.json` / `%LOCALAPPDATA%\freefall\auth.json`), refreshing automatically when needed
 /// 3. `$CODEX_HOME/auth.json` or `~/.codex/auth.json`
 /// 4. `codex app-server --stdio` JSON-RPC (`initialize` -> `account/read`) fallback
 pub async fn resolve() -> Result<Credentials> {
-    resolve_with(&ResolveEnv::from_process()).await
+    resolve_for(&Accounts::load(None, false)?).await
+}
+
+pub(crate) async fn resolve_for(accounts: &Accounts) -> Result<Credentials> {
+    resolve_with(&ResolveEnv::from_process(accounts)).await
 }
 
 /// Inspect current authentication status without triggering network token refresh.
 /// Suitable for displaying account status in `--bar`.
 pub async fn inspect_status() -> AuthStatus {
-    let mut env = ResolveEnv::from_process();
+    match Accounts::load(None, false) {
+        Ok(accounts) => inspect_status_for(&accounts).await,
+        Err(err) => AuthStatus::SignedOut {
+            reason: Some(err.to_string()),
+        },
+    }
+}
+
+pub(crate) async fn inspect_status_for(accounts: &Accounts) -> AuthStatus {
+    let mut env = ResolveEnv::from_process(accounts);
     env.app_server_timeout = STATUS_APP_SERVER_TIMEOUT;
     inspect_status_with(&env).await
 }
 
 async fn resolve_with(env: &ResolveEnv) -> Result<Credentials> {
-    if let Some(raw_token) = &env.access_token {
+    if env.profile.is_none()
+        && let Some(raw_token) = &env.access_token
+    {
         let token = raw_token.trim();
         ensure!(!token.is_empty(), "{ENV_ACCESS_TOKEN} is set but empty");
         let account_id = env
@@ -753,67 +823,86 @@ async fn resolve_with(env: &ResolveEnv) -> Result<Credentials> {
         return Ok(Credentials::new(token, account_id, AuthSource::Env));
     }
 
-    if let Some(path) = &env.freefall_auth_path
-        && path.exists()
-    {
-        let mut stored = load_stored_tokens(path)?;
-        let now = env.now();
-        if stored.needs_refresh_at(now) {
-            if stored.refresh_token.is_empty() {
-                bail!(
-                    "Saved ChatGPT sign-in expired. Click Sign in in the bar or run `freefall --login`."
-                );
-            }
-            let _guard = refresh_lock().lock().await;
-            if let Ok(latest) = load_stored_tokens(path) {
-                stored = latest;
-            }
+    if let Some(path) = &env.freefall_auth_path {
+        let slot = TokenSlot {
+            path,
+            profile: env.profile.as_ref(),
+        };
+        if let Some(mut stored) = slot.load()? {
             if stored.needs_refresh_at(env.now()) {
-                let refreshed = refresh_tokens(&env.oauth, &stored)
-                    .await
-                    .context("Saved ChatGPT sign-in expired and could not be refreshed. Click Sign in or run `freefall --login`")?;
-                save_stored_tokens(path, &refreshed)?;
-                stored = refreshed;
+                let _guard = refresh_lock().lock().await;
+                stored = slot.load()?.context("Signed out during token refresh")?;
+                if stored.needs_refresh_at(env.now()) {
+                    ensure!(
+                        !stored.refresh_token.is_empty(),
+                        "Saved ChatGPT sign-in expired. Sign in again."
+                    );
+                    let refreshed = refresh_tokens(&env.oauth, &stored)
+                        .await
+                        .context("Saved ChatGPT sign-in could not be refreshed. Sign in again.")?;
+                    slot.save_refresh(&stored, &refreshed)?;
+                    stored = refreshed;
+                }
             }
+            return Ok(Credentials::new(
+                stored.access_token,
+                stored.account_id,
+                AuthSource::FreefallAuth(path.clone()),
+            ));
         }
-        return Ok(Credentials::new(
-            stored.access_token,
-            stored.account_id,
-            AuthSource::FreefallAuth(path.clone()),
-        ));
+    }
+    if let Some(p) = &env.profile {
+        bail!(
+            "Account '{}' is signed out. {}",
+            p.name,
+            profile_sign_in_hint(&p.name)
+        );
     }
 
     let primary_path = auth_json_path(env.codex_home.as_deref(), env.home.as_deref());
-    let file_err = match &primary_path {
+    let file_read_err = match &primary_path {
         Some(path) => match fs::read_to_string(path) {
             Ok(contents) => {
                 return parse_auth_json(&contents, path, AuthSource::AuthFile(path.clone()));
             }
-            Err(err) => format!("{}: {err}", path.display()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => Some(format!("{}: {err}", path.display())),
         },
-        None => "HOME and CODEX_HOME are unset".to_owned(),
+        None => None,
     };
 
+    let hint = default_sign_in_hint();
     if let Some(codex) = &env.codex_bin {
         match resolve_via_app_server(codex, primary_path.as_deref(), env.app_server_timeout).await {
             Ok(creds) => return Ok(creds),
             Err(app_err) => {
+                if let Some(file_err) = file_read_err {
+                    bail!(
+                        "Not signed in to Freefall (optional Codex fallback failed: {file_err}; codex app-server: {app_err:#}). {hint}"
+                    );
+                }
                 bail!(
-                    "Cannot load credentials ({file_err}; codex app-server fallback failed: {app_err:#}). Click Sign in, run `freefall --login` or `codex login`, or set {ENV_ACCESS_TOKEN}."
+                    "Not signed in to Freefall (optional codex app-server fallback failed: {app_err:#}). {hint}"
                 );
             }
         }
     }
 
-    bail!(
-        "Cannot open Codex auth.json ({file_err}) and `codex` was not found on PATH. Click Sign in, run `freefall --login` or `codex login`, or set {ENV_ACCESS_TOKEN}."
-    )
+    if let Some(file_err) = file_read_err {
+        bail!(
+            "Not signed in to Freefall (could not read optional Codex auth.json: {file_err}). {hint}"
+        );
+    }
+
+    bail!("Not signed in to Freefall. {hint}")
 }
 
 async fn inspect_status_with(env: &ResolveEnv) -> AuthStatus {
     let now = env.now();
 
-    if let Some(raw_token) = &env.access_token {
+    if env.profile.is_none()
+        && let Some(raw_token) = &env.access_token
+    {
         let token = raw_token.trim();
         if token.is_empty() {
             return AuthStatus::SignedOut {
@@ -840,22 +929,29 @@ async fn inspect_status_with(env: &ResolveEnv) -> AuthStatus {
         });
     }
 
-    let mut invalid_freefall_reason = None;
-    if let Some(path) = &env.freefall_auth_path
-        && path.exists()
-    {
-        match load_stored_tokens(path) {
-            Ok(stored) => {
+    if let Some(path) = &env.freefall_auth_path {
+        let slot = TokenSlot {
+            path,
+            profile: env.profile.as_ref(),
+        };
+        match slot.load() {
+            Ok(Some(stored)) => {
                 return AuthStatus::SignedIn(stored.summary(
                     AuthSource::FreefallAuth(path.clone()),
                     now,
                     true,
                 ));
             }
+            Ok(None) => (),
             Err(err) => {
-                invalid_freefall_reason = Some(err.to_string());
+                return AuthStatus::SignedOut {
+                    reason: Some(err.to_string()),
+                };
             }
         }
+    }
+    if env.profile.is_some() {
+        return AuthStatus::SignedOut { reason: None };
     }
 
     let primary_path = auth_json_path(env.codex_home.as_deref(), env.home.as_deref());
@@ -884,9 +980,7 @@ async fn inspect_status_with(env: &ResolveEnv) -> AuthStatus {
         });
     }
 
-    AuthStatus::SignedOut {
-        reason: invalid_freefall_reason,
-    }
+    AuthStatus::SignedOut { reason: None }
 }
 
 struct Pkce {
@@ -1270,12 +1364,11 @@ fn build_authorize_url(
 
 async fn sign_in_browser_with_listener<F>(
     config: &OAuthConfig,
-    save_path: &Path,
     listener: TcpListener,
     open_browser: bool,
     cancel: CancellationToken,
     mut on_progress: F,
-) -> Result<AccountSummary>
+) -> Result<StoredTokens>
 where
     F: FnMut(SignInProgress),
 {
@@ -1340,12 +1433,7 @@ where
         _ = cancel.cancelled() => bail!("Sign-in canceled"),
         res = exchange_authorization_code(config, &code, &redirect_uri, &pkce.verifier) => res?,
     };
-    save_stored_tokens(save_path, &tokens)?;
-    Ok(tokens.summary(
-        AuthSource::FreefallAuth(save_path.to_path_buf()),
-        unix_now_secs(),
-        true,
-    ))
+    Ok(tokens)
 }
 
 #[derive(Clone, Debug)]
@@ -1415,11 +1503,10 @@ async fn request_device_code(config: &OAuthConfig) -> Result<DeviceCodeChallenge
 
 async fn sign_in_device_code_with<F>(
     config: &OAuthConfig,
-    save_path: &Path,
     open_browser: bool,
     cancel: CancellationToken,
     mut on_progress: F,
-) -> Result<AccountSummary>
+) -> Result<StoredTokens>
 where
     F: FnMut(SignInProgress),
 {
@@ -1498,12 +1585,7 @@ where
                             code_verifier,
                         ) => res?,
                     };
-                    save_stored_tokens(save_path, &tokens)?;
-                    return Ok(tokens.summary(
-                        AuthSource::FreefallAuth(save_path.to_path_buf()),
-                        unix_now_secs(),
-                        true,
-                    ));
+                    return Ok(tokens);
                 }
             }
             Err(err) => {
@@ -1525,7 +1607,7 @@ where
 
 async fn sign_in_with<F>(
     config: &OAuthConfig,
-    save_path: &Path,
+    (path, accounts): (&Path, &Accounts),
     method: SignInMethod,
     bind_port: u16,
     open_browser: bool,
@@ -1535,9 +1617,10 @@ async fn sign_in_with<F>(
 where
     F: FnMut(SignInProgress),
 {
-    match method {
+    let completion = cancel.clone();
+    let tokens = match method {
         SignInMethod::DeviceCode => {
-            sign_in_device_code_with(config, save_path, open_browser, cancel, on_progress).await
+            sign_in_device_code_with(config, open_browser, cancel, on_progress).await
         }
         SignInMethod::Browser => {
             on_progress(SignInProgress::Starting);
@@ -1548,15 +1631,7 @@ where
                         "Could not open local sign-in callback on {OAUTH_LOOPBACK_HOST}:{bind_port}; try device-code sign-in instead"
                     )
                 })?;
-            sign_in_browser_with_listener(
-                config,
-                save_path,
-                listener,
-                open_browser,
-                cancel,
-                on_progress,
-            )
-            .await
+            sign_in_browser_with_listener(config, listener, open_browser, cancel, on_progress).await
         }
         SignInMethod::Auto => {
             on_progress(SignInProgress::Starting);
@@ -1564,7 +1639,6 @@ where
                 Ok(listener) => {
                     sign_in_browser_with_listener(
                         config,
-                        save_path,
                         listener,
                         open_browser,
                         cancel,
@@ -1572,13 +1646,19 @@ where
                     )
                     .await
                 }
-                Err(_) => {
-                    sign_in_device_code_with(config, save_path, open_browser, cancel, on_progress)
-                        .await
-                }
+                Err(_) => sign_in_device_code_with(config, open_browser, cancel, on_progress).await,
             }
         }
-    }
+    }?;
+    ensure!(!completion.is_cancelled(), "Sign-in canceled");
+    let profile = accounts.current.as_ref();
+    let create = profile.is_some_and(|p| !accounts.profiles.contains(p));
+    TokenSlot { path, profile }.save_login(&tokens, create)?;
+    Ok(tokens.summary(
+        AuthSource::FreefallAuth(path.to_path_buf()),
+        unix_now_secs(),
+        true,
+    ))
 }
 
 /// Perform interactive native ChatGPT OAuth sign-in and store credentials in
@@ -1591,11 +1671,20 @@ pub async fn sign_in<F>(
 where
     F: FnMut(SignInProgress),
 {
+    sign_in_for(&Accounts::load(None, false)?, method, cancel, on_progress).await
+}
+
+pub(crate) async fn sign_in_for(
+    accounts: &Accounts,
+    method: SignInMethod,
+    cancel: CancellationToken,
+    on_progress: impl FnMut(SignInProgress),
+) -> Result<AccountSummary> {
     let save_path = freefall_auth_path()
         .context("Could not determine user state directory for storing sign-in credentials")?;
     sign_in_with(
         &OAuthConfig::default(),
-        &save_path,
+        (&save_path, accounts),
         method,
         OAUTH_LOOPBACK_PORT,
         true,
@@ -1887,7 +1976,12 @@ async fn resolve_via_app_server(
 
 /// Run interactive native ChatGPT OAuth sign-in from the CLI and verify credentials.
 pub async fn login() -> Result<()> {
+    login_for(&Accounts::load(None, false)?).await
+}
+
+pub async fn login_for(accounts: &Accounts) -> Result<()> {
     println!("=== freefall Login ===");
+    println!("Profile: {}", accounts.label());
     let cancel = CancellationToken::new();
     let cancel_signal = cancel.clone();
     let signal_task = tokio::spawn(async move {
@@ -1896,34 +1990,39 @@ pub async fn login() -> Result<()> {
         }
     });
 
-    let summary = sign_in(SignInMethod::Auto, cancel, |progress| match progress {
-        SignInProgress::Starting => {
-            println!("Starting ChatGPT sign-in...");
-        }
-        SignInProgress::BrowserPending { auth_url } => {
-            println!("Opened your browser to sign in with ChatGPT.");
-            println!("If the browser did not open, visit:\n  {auth_url}");
-            println!("Waiting for sign-in callback (Ctrl+C to cancel)...");
-        }
-        SignInProgress::DeviceCode {
-            user_code,
-            verification_url,
-        } => {
-            println!("Visit {verification_url} and enter this code:");
-            println!("  {user_code}");
-            println!("Waiting for approval (Ctrl+C to cancel)...");
-        }
-        SignInProgress::Exchanging => {
-            println!("Completing sign-in...");
-        }
-    })
+    let summary = sign_in_for(
+        accounts,
+        SignInMethod::Auto,
+        cancel,
+        |progress| match progress {
+            SignInProgress::Starting => {
+                println!("Starting ChatGPT sign-in...");
+            }
+            SignInProgress::BrowserPending { auth_url } => {
+                println!("Opened your browser to sign in with ChatGPT.");
+                println!("If the browser did not open, visit:\n  {auth_url}");
+                println!("Waiting for sign-in callback (Ctrl+C to cancel)...");
+            }
+            SignInProgress::DeviceCode {
+                user_code,
+                verification_url,
+            } => {
+                println!("Visit {verification_url} and enter this code:");
+                println!("  {user_code}");
+                println!("Waiting for approval (Ctrl+C to cancel)...");
+            }
+            SignInProgress::Exchanging => {
+                println!("Completing sign-in...");
+            }
+        },
+    )
     .await;
 
     signal_task.abort();
     let summary = summary?;
 
     println!("Verifying credentials...");
-    let creds = resolve()
+    let creds = resolve_for(accounts)
         .await
         .context("Sign-in succeeded, but freefall could not load credentials")?;
     println!("Login verified.");
@@ -1933,6 +2032,116 @@ pub async fn login() -> Result<()> {
         println!("  account id  : {account_id}");
     }
     Ok(())
+}
+
+fn parse_yes_no_default_yes(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes")
+}
+
+async fn read_prompt_line() -> Result<Option<String>> {
+    // A blocking Tokio stdin read would hold runtime shutdown open on SIGINT.
+    let (tx, rx) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("auth-prompt".into())
+        .spawn(move || {
+            let mut line = String::new();
+            let res = io::stdin().lock().read_line(&mut line).map(|n| (n, line));
+            let _ = tx.send(res);
+        })?;
+    tokio::select! {
+        biased;
+        signal = crate::interrupt() => {
+            signal?;
+            bail!("Sign-in canceled");
+        }
+        res = rx => match res {
+            Ok(Ok((0, _))) => Ok(None),
+            Ok(Ok((_, line))) => Ok(Some(line)),
+            Ok(Err(err)) => Err(err).context("Reading sign-in confirmation"),
+            Err(_) => Ok(None),
+        },
+    }
+}
+
+async fn ensure_cli_auth_with<PromptFn, PromptFut, LoginFn, LoginFut>(
+    env: &ResolveEnv,
+    accounts: &Accounts,
+    allow_prompt: bool,
+    prompt_user: PromptFn,
+    run_login: LoginFn,
+) -> Result<()>
+where
+    PromptFn: FnOnce(&str, &str) -> PromptFut,
+    PromptFut: std::future::Future<Output = Result<bool>>,
+    LoginFn: FnOnce() -> LoginFut,
+    LoginFut: std::future::Future<Output = Result<()>>,
+{
+    let err = match resolve_with(env).await {
+        Ok(_) => return Ok(()),
+        Err(err) => err,
+    };
+
+    // If FREEFALL_ACCESS_TOKEN is explicitly set for the Default profile,
+    // signing in natively would still be overridden by the environment variable.
+    if !allow_prompt || (env.profile.is_none() && env.access_token.is_some()) {
+        return Err(err);
+    }
+
+    let (notice, prompt) = if let Some(profile) = &accounts.current {
+        let msg = format!("{err:#}");
+        let notice = if msg.starts_with(&format!("Account '{}' is signed out.", profile.name)) {
+            format!("Account '{}' is not signed in.", profile.name)
+        } else {
+            msg
+        };
+        (
+            notice,
+            format!("Sign in to '{}' with ChatGPT now? [Y/n] ", profile.name),
+        )
+    } else {
+        let msg = format!("{err:#}");
+        let notice = if msg.starts_with("Not signed in to Freefall") {
+            "Not signed in to Freefall (ChatGPT sign-in is built in — Codex CLI is not required)."
+                .to_owned()
+        } else {
+            msg
+        };
+        (notice, "Sign in with ChatGPT now? [Y/n] ".to_owned())
+    };
+
+    if prompt_user(&notice, &prompt).await? {
+        run_login().await
+    } else {
+        Err(err)
+    }
+}
+
+/// Verify credentials before starting a CLI session. When `allow_prompt` is true
+/// (interactive terminal), offer to run the built-in ChatGPT OAuth sign-in flow
+/// immediately so users do not need the `codex` CLI or a separate setup step.
+pub async fn ensure_cli_auth(accounts: &Accounts, allow_prompt: bool) -> Result<()> {
+    let env = ResolveEnv::from_process(accounts);
+    ensure_cli_auth_with(
+        &env,
+        accounts,
+        allow_prompt,
+        |notice, prompt| {
+            let notice = notice.to_owned();
+            let prompt = prompt.to_owned();
+            async move {
+                println!("{notice}");
+                print!("{prompt}");
+                let _ = io::stdout().flush();
+                match read_prompt_line().await? {
+                    Some(line) => Ok(parse_yes_no_default_yes(&line)),
+                    None => Ok(false),
+                }
+            }
+        },
+        || login_for(accounts),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1967,8 +2176,9 @@ mod tests {
         format!("{header}.{body}.signature")
     }
 
-    fn base_env() -> ResolveEnv {
+    pub(super) fn base_env() -> ResolveEnv {
         ResolveEnv {
+            profile: None,
             access_token: None,
             account_id: None,
             freefall_auth_path: None,
@@ -2230,6 +2440,9 @@ done
         .await
         .unwrap_err();
         let msg = err.to_string();
+        assert!(msg.starts_with("Not signed in to Freefall."), "{msg}");
+        assert!(msg.contains("Codex CLI is not required"), "{msg}");
+        assert!(!msg.contains("Cannot open Codex auth.json"), "{msg}");
         assert!(msg.contains("freefall --login"), "{msg}");
         assert!(msg.contains("codex login"), "{msg}");
         assert!(msg.contains(ENV_ACCESS_TOKEN), "{msg}");
@@ -2472,7 +2685,7 @@ done
             tokio::spawn(async move {
                 sign_in_with(
                     &config,
-                    &auth_path,
+                    (&auth_path, &Accounts::default()),
                     SignInMethod::Browser,
                     0,
                     false,
@@ -2634,11 +2847,13 @@ done
             poll_override: Some(Duration::from_millis(15)),
         };
 
+        let accounts = Accounts::load_at(Some(&auth_path), Some("Studio"), true)?;
+        assert!(!auth_path.exists());
         let seen_code = Arc::new(Mutex::new(None::<String>));
         let seen_code_cb = seen_code.clone();
         let summary = sign_in_with(
             &config,
-            &auth_path,
+            (&auth_path, &accounts),
             SignInMethod::DeviceCode,
             0,
             false,
@@ -2657,7 +2872,22 @@ done
         assert_eq!(summary.email.as_deref(), Some("device@example.com"));
         assert_eq!(summary.plan.as_deref(), Some("plus"));
         assert_eq!(summary.account_id.as_deref(), Some("acct_device"));
-        assert!(auth_path.is_file());
+        let selected = Accounts::load_at(Some(&auth_path), Some("Studio"), false)?;
+        assert_eq!(selected.current, accounts.current);
+        assert!(
+            Accounts::load_at(Some(&auth_path), None, false)?
+                .current
+                .is_none()
+        );
+        let status = inspect_status_with(&ResolveEnv {
+            freefall_auth_path: Some(auth_path),
+            profile: selected.current,
+            access_token: Some("other-token".into()),
+            ..base_env()
+        })
+        .await;
+        assert_eq!(status.summary().unwrap().email, summary.email);
+        assert_eq!(status.summary().unwrap().plan, summary.plan);
         Ok(())
     }
 
@@ -2729,7 +2959,7 @@ done
         let saw_device_cb = saw_device.clone();
         let summary = sign_in_with(
             &config,
-            &auth_path,
+            (&auth_path, &Accounts::default()),
             SignInMethod::Auto,
             busy_port,
             false,
@@ -2751,6 +2981,11 @@ done
 
     #[tokio::test]
     async fn expired_freefall_token_refreshes_automatically_and_updates_disk() -> Result<()> {
+        check_refresh(false).await?;
+        check_refresh(true).await
+    }
+
+    async fn check_refresh(named: bool) -> Result<()> {
         let old_access = make_jwt(&json!({ "exp": 1_699_999_900u64 }));
         let new_access = make_jwt(&json!({ "exp": 1_800_000_000u64 }));
         let new_id = make_jwt(&json!({
@@ -2788,8 +3023,18 @@ done
 
         let dir = tempfile::tempdir()?;
         let auth_path = dir.path().join("freefall").join("auth.json");
-        save_stored_tokens(
-            &auth_path,
+        let profile = if named {
+            Accounts::default()
+                .edit_at(&auth_path, AccountEdit::Add("Work".into()))?
+                .current
+        } else {
+            None
+        };
+        let slot = TokenSlot {
+            path: &auth_path,
+            profile: profile.as_ref(),
+        };
+        slot.save_login(
             &StoredTokens {
                 id_token: String::new(),
                 access_token: old_access,
@@ -2799,6 +3044,7 @@ done
                 plan: None,
                 expires_at: 1_699_999_900,
             },
+            false,
         )?;
 
         let config = OAuthConfig {
@@ -2809,6 +3055,7 @@ done
 
         // Passive status reports refreshable without contacting the network.
         let status = inspect_status_with(&ResolveEnv {
+            profile: profile.clone(),
             freefall_auth_path: Some(auth_path.clone()),
             oauth: config.clone(),
             now_secs: Some(1_700_000_000),
@@ -2826,6 +3073,7 @@ done
 
         // Active resolve refreshes and writes the new tokens to disk.
         let creds = resolve_with(&ResolveEnv {
+            profile: profile.clone(),
             freefall_auth_path: Some(auth_path.clone()),
             oauth: config,
             now_secs: Some(1_700_000_000),
@@ -2835,7 +3083,7 @@ done
         server.abort();
 
         assert_eq!(creds.access_token(), new_access);
-        let persisted = load_stored_tokens(&auth_path)?;
+        let persisted = slot.load()?.unwrap();
         assert_eq!(persisted.refresh_token, "rt_new");
         assert_eq!(persisted.email.as_deref(), Some("refreshed@example.com"));
         assert_eq!(persisted.plan.as_deref(), Some("pro"));
@@ -2862,7 +3110,7 @@ done
             tokio::spawn(async move {
                 sign_in_with(
                     &config,
-                    &auth_path,
+                    (&auth_path, &Accounts::default()),
                     SignInMethod::Browser,
                     0,
                     false,
@@ -2902,7 +3150,7 @@ done
         let task = tokio::spawn(async move {
             sign_in_with(
                 &config,
-                &auth_path,
+                (&auth_path, &Accounts::default()),
                 SignInMethod::Browser,
                 0,
                 false,
@@ -2983,6 +3231,165 @@ done
             }
             other => panic!("expected Env SignedIn, got {other:?}"),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_yes_no_default_yes_handles_common_inputs() {
+        assert!(parse_yes_no_default_yes(""));
+        assert!(parse_yes_no_default_yes("   \n"));
+        assert!(parse_yes_no_default_yes("y"));
+        assert!(parse_yes_no_default_yes("Y"));
+        assert!(parse_yes_no_default_yes("yes"));
+        assert!(parse_yes_no_default_yes(" YES \n"));
+        assert!(!parse_yes_no_default_yes("n"));
+        assert!(!parse_yes_no_default_yes("no"));
+        assert!(!parse_yes_no_default_yes("maybe"));
+    }
+
+    #[tokio::test]
+    async fn ensure_cli_auth_handles_signed_in_prompt_and_non_interactive_flows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let accounts = Accounts::default();
+
+        // Already signed in: neither prompt nor login should run.
+        let signed_in_env = ResolveEnv {
+            access_token: Some("valid-token".into()),
+            ..base_env()
+        };
+        let prompted = Arc::new(AtomicUsize::new(0));
+        let logged_in = Arc::new(AtomicUsize::new(0));
+        let p = prompted.clone();
+        let l = logged_in.clone();
+        ensure_cli_auth_with(
+            &signed_in_env,
+            &accounts,
+            true,
+            move |_, _| async move {
+                p.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            },
+            move || async move {
+                l.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await?;
+        assert_eq!(prompted.load(Ordering::SeqCst), 0);
+        assert_eq!(logged_in.load(Ordering::SeqCst), 0);
+
+        let signed_out_env = ResolveEnv {
+            freefall_auth_path: Some(dir.path().join("missing-ff.json")),
+            codex_home: Some(dir.path().join("missing-codex")),
+            ..base_env()
+        };
+
+        // Non-interactive: fails fast without prompting.
+        let p = prompted.clone();
+        let l = logged_in.clone();
+        let err = ensure_cli_auth_with(
+            &signed_out_env,
+            &accounts,
+            false,
+            move |_, _| async move {
+                p.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            },
+            move || async move {
+                l.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("freefall --login"), "{err:#}");
+        assert_eq!(prompted.load(Ordering::SeqCst), 0);
+        assert_eq!(logged_in.load(Ordering::SeqCst), 0);
+
+        // Interactive & accepted: prompts with clear notice and runs login.
+        let p = prompted.clone();
+        let l = logged_in.clone();
+        ensure_cli_auth_with(
+            &signed_out_env,
+            &accounts,
+            true,
+            move |notice, prompt| {
+                assert!(notice.contains("Codex CLI is not required"), "{notice}");
+                assert!(prompt.contains("[Y/n]"), "{prompt}");
+                async move {
+                    p.fetch_add(1, Ordering::SeqCst);
+                    Ok(true)
+                }
+            },
+            move || async move {
+                l.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await?;
+        assert_eq!(prompted.load(Ordering::SeqCst), 1);
+        assert_eq!(logged_in.load(Ordering::SeqCst), 1);
+
+        // Interactive & declined: does not run login and returns original error.
+        let l = logged_in.clone();
+        let err = ensure_cli_auth_with(
+            &signed_out_env,
+            &accounts,
+            true,
+            |_, _| async { Ok(false) },
+            move || async move {
+                l.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Not signed in to Freefall"),
+            "{err:#}"
+        );
+        assert_eq!(logged_in.load(Ordering::SeqCst), 1);
+
+        // Empty FREEFALL_ACCESS_TOKEN set: fails directly without prompting.
+        let empty_env = ResolveEnv {
+            access_token: Some("   ".into()),
+            ..base_env()
+        };
+        let p = prompted.clone();
+        let err = ensure_cli_auth_with(
+            &empty_env,
+            &accounts,
+            true,
+            move |_, _| async move {
+                p.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            },
+            || async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains(ENV_ACCESS_TOKEN), "{err:#}");
+        assert_eq!(prompted.load(Ordering::SeqCst), 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn identifies_landdive_without_a_pinned_client_version() -> Result<()> {
+        let creds = Credentials::new("test-token", Some("test-account".into()), AuthSource::Env);
+        let headers = creds.client_headers()?;
+        assert_eq!(
+            headers[header::USER_AGENT],
+            format!(
+                "Landdive/{} ({}) SkydiveEvents/1",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS
+            )
+        );
+        assert!(!headers.contains_key("oai-client-version"));
+        assert_eq!(headers[header::ACCEPT], "application/json");
+        assert_eq!(headers["chatgpt-account-id"], "test-account");
+        assert!(headers[header::AUTHORIZATION].is_sensitive());
         Ok(())
     }
 }

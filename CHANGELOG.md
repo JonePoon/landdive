@@ -1,5 +1,98 @@
 # 变更日志 (Changelog)
 
+## v0.17.0 (Unreleased) — 对标 Freefall v0.15.0 工程加固、全多 LLM 跨会话任务记忆与三协议推理/加速升级
+
+### 截屏 10s 卡顿容错、实时陈旧帧防护与 Skydive 403 修复 (`src/session.rs`, `src/llm/stream.rs`, `src/llm/agent.rs`, `src/llm/live.rs`, `src/auth.rs`)
+- **中途截屏 10s 指数退避容错**：`Session::frames()` 区分首帧失败（3 次即断）与中途截屏卡顿，失败时立即清空新鲜帧交付标记以阻塞误操作输入，按 `150ms → 1s` 指数退避并同时监听 `display_changed()`，在 `10s` 宽限期内自动恢复并上报状态日志。
+- **实时视觉陈旧帧硬拦截**：为 `LiveFrameBuffer` 新增 `invalidate`、`latest_fresh`、`last_captured_age` 与 `wait_fresh`，`AgentDriver` 与 Gemini Live 推流循环统一拒绝超过 `3s` 的过期旧帧，杜绝卡顿期间喂送旧画面导致盲点。
+- **修复 Skydive 过期版本号 HTTP 403**：移除硬编码 `oai-client-version` 请求头，动态生成 `Landdive/{version} ({os}) SkydiveEvents/1` User-Agent。
+
+### 全多 LLM 跨会话任务记忆引擎 (`src/task_memory.rs`, `src/llm/prompt.rs`, `src/config.rs`, `src/options.rs`, `src/main.rs`, `src/llm/agent.rs`, `src/bar.rs`)
+- **脱敏原子存储与隐私隔离**：面向 OpenAI 兼容 / Anthropic / Gemini / 本地 Ollama 与 Gemini Live 的本地 `task_memory.jsonl` 记忆存储，落盘前强制经 `redact_secret` 脱敏与控制字符清洗，自动拒存密码管理器与敏感暂停会话；进程内互斥锁 + 文件排他锁 + 原子重命名（Unix `0600`），保留 30 天 / 400 条 / 2 MiB 上限。
+- **双语相关度检索与防提示词注入围栏**：结合英文词 token 与中文 2-gram 重叠及时间衰减打分，召回结果以不可信历史参考围栏包裹注入系统上下文；开放 `--task-memory` / `--no-task-memory` / `--reset-task-memory` CLI、`--probe`/`--doctor` 统计以及「设置 → 常规设置」开关、条数/体积统计与一键清空按钮。
+
+### 三协议推理强度 (`xhigh`)、加速通道 (`fast`) 与 HTTP 400 自动降级 (`src/llm/config.rs`, `src/llm/client.rs`, `src/session/planner/*`, `src/bar/planner.rs`, `src/bar.rs`)
+- **多协议推理与加速调优**：`REASONING_EFFORTS` 扩展至 `xhigh`，新增 `LLM_REASONING_EFFORTS` 与 `LLM_SERVICE_TIERS`（`fast` → OpenAI `priority`、`flex`）；OpenAI 下发 `reasoning_effort`/`service_tier`，Gemini 映射 `thinkingBudget`（保留 `gemini-2.5-pro` 防 400 保护），Anthropic 自动启用 `thinking` 预算并移除不兼容 `temperature`；Planner 同步支持 `Effort` 与 `Fast` 配置；「设置 → 模型配置」新增全中文推理强度与加速通道选项并自动热切换。
+- **第三方网关透明 400 降级**：遇不支持可选调优字段的兼容网关返回 HTTP 400 时，自动剥离对应字段并无感重试一次。
+
+### 自更新 GitHub API 限流回退与安全加固 (`src/update.rs`)
+- **`GH_TOKEN`/`GITHUB_TOKEN` 同源守卫与无 API 回退**：支持可选 GitHub 令牌（`GH_TOKEN` 优先、`Debug` 脱敏 `[REDACTED]`、严格禁止发送给自定义镜像或跨源重定向）；对 403/429 限流输出人类可读等待时长与配额建议；API 失败时自动回退 `github.com/…/releases/latest` 严格同源重定向并依次校验 `SHA256SUMS` / `SHA256SUMS.txt`（未列出安装包时降级仅提供发布页，绝不跳过校验），完整保留 Landdive 品牌常量与 `SHA256SUMS.minisig` 钩子。
+
+### 控制条零空闲重绘、iOS 远程控制配置与规划器全中文汉化 (`src/bar.rs`, `src/bar/planner.rs`)
+- **新增 `--mode ios` 远程控 iPhone 与实时镜像窗口**：接入 WebDriverAgent 远程控 iPhone 与桌面实时镜像窗口（支持 `--ios-wda-url` / `--ios-mjpeg-url` / `--ios-view`），在「设置 → 常规设置」新增全中文「iPhone / iOS (WebDriverAgent)」WDA 地址与「实时镜像窗口 / 仅文字回复」显示方式切换，并按连接与显示模式自动门控画布测试与显隐按钮。
+- **规划器面板全面简体中文汉化**：完成 `src/bar/planner.rs` 全部标签、复查间隔、推理强度、极速加速 (Fast)、暂停/继续与活动流文案的简体中文汉化并同步更新单元测试断言。
+- **消除唤醒词待机 30fps 空转**：新增 `BarState::mic_wave_active()` 与 `BarApp::step_mic_smoother()`，麦克风关闭待机时重置平滑器并停止无效重绘。
+- **`fit_size()` 有限次重试**：新增 `MAX_RESIZE_RETRIES`（5 次）与精确剩余延迟调度，合成器丢失尺寸指令时有限重试、对齐后自动归零计数。
+
+## v0.16.0 (2026-12-22) — 企业治理策略与脱敏审计、Visual Skills 技能库、三协议原生 Tool Calling 与全协议 SSE 流式引擎、8 工具 MCP 升级与全局热键
+
+### 企业合规治理与脱敏审计底座 (`src/policy.rs`, `src/lib.rs`)
+- **只读企业策略文件 (`policy.toml`)**：支持读取 `%ProgramData%\Landdive\policy.toml`（非 Windows 为 `/etc/landdive/policy.toml`，可通过 `LANDDIVE_POLICY_PATH` 覆盖），提供模型接口域名白名单（支持精确主机名、端口、IPv6 `[::1]` 与 `*.domain` 子域通配符）、强制开启高危人工确认、锁定运行安全模式（`Drive`/`Guide`/`Dry-run`）、追加企业敏感进程隐私黑名单、全局禁用 MCP 通道与开启审计日志等治理开关；文件缺失或无权限静默退回默认，解析异常记录 `runtime.log` 告警且绝不 panic。
+- **结构化脱敏审计日志 (`audit.jsonl`)**：在 GUI Agent 执行循环与 MCP 通道统一接入 `record_audit`，所有字段落盘前强制经 `redact_secret` 脱敏，超出 1 MiB 自动截断轮转，保障组织可观测性与防密钥泄漏。
+
+### Visual Skills 桌面技能资产库与 Ed25519 离线验签 (`src/skills.rs`, `src/bar/history_skills.rs`)
+- **内置 6 大 Windows 桌面精选 SOP 与自定义技能 CRUD**：开箱内置「界面引导：查找系统设置」「整理下载目录」「屏幕内容速览与要点总结」「排查并定位高占用应用」「表格/文档重点区域圈注教学」「多步骤任务接管执行」6 个已认证技能，支持新建、编辑、删除自定义技能（内置技能受保护不可误删）、按 ID/名称检索以及从「任务历史」抽屉一键将历史指令「存为技能」。
+- **Ed25519 离线签名认证**：沿用与 `src/license.rs` 同标准的 `ring` Ed25519 公钥对规范化载荷 `id|name|mode|prompt` 执行离线验签并标记 `verified` 认证徽章。
+
+### MCP Server 升级至 8 个标准工具 (`src/mcp.rs`)
+- **新增第 8 个工具 `desktop_list_skills`**：支持可选 `tag` 与 `query` 过滤，向 Claude Code、Codex、Cursor 等外部 Agent 暴露内置与自定义桌面 SOP 技能清单。
+- **企业策略硬拦截与全链路审计**：所有 `tools/call` 调用前先评估当前生效的 `EnterprisePolicy`——`disable_mcp = true` 时直接拒绝，`force_agent_mode` 为 `Guide` 或 `DryRun` 时硬拦截全部 4 个写操作工具（`desktop_click`/`desktop_type`/`desktop_hotkey`/`desktop_open`）并仅放行观察、画布与技能查询工具；每次放行或拦截均写入脱敏审计记录。
+
+### 多模型协议现代化与 Gemini Live 生产可用性 (`src/llm/client.rs`, `src/llm/agent.rs`, `src/llm/live.rs`, `src/llm/stream.rs`)
+- **三协议原生 Tool Calling 与全协议 SSE 流式响应**：支持 OpenAI `tool_calls`、Anthropic `tool_use` 与 Gemini `functionCall` 原生结构化响应解析及对不兼容网关的自动透明降级；补齐 Anthropic `stream: true` 与 Gemini `:streamGenerateContent?alt=sse` 全协议流式预览与 `usage` 提取。
+- **Gemini Live 代理隧道与长会话续传**：支持读取 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 建立 HTTP `CONNECT` 代理隧道（含 Basic 鉴权）；启用 `contextWindowCompression.slidingWindow` 与 `sessionResumption` 自动续传句柄，突破单会话时长限制。
+- **企业端点与进程隐私硬门控**：`LlmClient::new` 初始化即强制校验域名白名单，`AgentDriver` 自动应用企业安全锁与额外敏感进程隐私暂停拦截。
+
+### 桌面 Pro 交互体验、全局呼出热键与零 Clippy 警告 (`src/config.rs`, `src/bar.rs`, `src/bar/hotkey.rs`, `src/overlay.rs`)
+- **Windows 全局呼出快捷键 (`Alt+Shift+Space`)**：独立后台线程注册 Win32 `RegisterHotKey`，随时唤出并聚焦悬浮控制条；热键被占用时优雅降级写日志绝不崩溃，可在设置→常规页开关并持久化至 `ConfigFile.global_hotkey`。
+- **透明画布自动淡出 TTL 全链路打通**：新增 `ConfigFile.ink_ttl_secs`（`0..=600` 秒）与设置页快捷档位（常驻 / 5s / 10s / 30s），覆盖层定时自动清理过期屏幕标注；同步展示企业策略生效横幅并锁定受控开关。
+- **模块化拆分与全仓零 Clippy 警告**：将历史记录与技能库抽屉独立拆分至 `src/bar/history_skills.rs`，并彻底清零全仓历史 Clippy 警告（`cargo clippy --bin landdive --lib --tests -- -D warnings` 零告警）。
+
+## v0.15.0 (2026-12-21) — 极限体积瘦身、MCP Server 开放、端到端隐私遮罩、Win32 底层引擎重构与商业桌面 Pro 体验
+
+### 极限体积瘦身与可选唤醒词特性 (`Cargo.toml`, `src/wake/mod.rs`, `src/lib.rs`, `src/fonts.rs`)
+- **拆分 `wake-word` 可选 Cargo Feature**：将 `tract-onnx`、`bzip2-rs`、`tar`、`rustfft` 移为可选依赖并纳入 `wake-word` feature（默认不编入标准版），大幅缩减 `landdive.exe` 产物体积与编译耗时；需要离线 Zipformer 本地唤醒词时可通过 `--features wake-word` 编译启用。
+- **零破坏轻量兼容层 (`src/wake/mod.rs`)**：在标准轻量版下完整保留 `Chime`、`WakeEvent`、`WakeHandle`、`WakeKind`、`WakePhase`、`play_chime`、`run_headless` 与 `model::resolve_cached` 公开签名，触发唤醒词时优雅提示「标准轻量版未编译本地唤醒词，可用 --features wake-word 启用」；字体加载线程名统一为 `landdive-fonts`。
+
+### 开放 MCP Server 协议接口 (`src/mcp.rs`, `src/options.rs`, `src/main.rs`)
+- **新增 `landdive --mcp` / `landdive mcp`**：内置生产级 Model Context Protocol (MCP) JSON-RPC 2.0 over stdio 服务器（支持 `initialize` `2024-11-05`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`），供 Claude Code、Codex、Cursor 等外部 Agent 安全调用本机桌面能力；独立隔离协议 `stdout` 句柄并将底层诊断日志重定向至 `stderr`，杜绝任何杂散日志污染协议流。
+- **7 个安全门控标准工具**：提供 `desktop_observe`（截屏 + UIA `#N` 控件树，自动涂黑密码区并阻断敏感密码管理器截屏）、`desktop_click`、`desktop_type`、`desktop_hotkey`、`desktop_open`、`desktop_ink_annotate`、`desktop_ink_clear`；所有动作强制经 `safety::check_dangerous` 与 `win_open` 白名单前置拦截（严禁绕过 `Alt+F4`/`Win+R`/`Shift+Delete`/`rm -rf`/高危脚本等安全门），并享有自窗口与 Windows UIPI 防护。
+
+### Windows 底层引擎重构 (`src/backend/*`, `src/readback*`)
+- **常驻单 MTA UIA 线程 + 受控分层 BFS + 敏感区采集 (`src/backend/win_uia.rs`)**：废弃 `spawn_blocking` COM 线程创建与无上限子树遍历，改为单飞去重常驻线程 + 有界 BFS、过滤 `IsOffscreen` 幽灵控件并支持 `Document` 富文本控件；收集 `IsPassword` 与密码管理器黑名单窗口区域至 `sensitive_rects` / `is_sensitive_app`，新增 `snapshot_foreground_with_capture` 直传物理捕获尺寸。
+- **DXGI 静止帧零拷贝复用、实时捕获几何与竖屏清晰缩放 (`src/backend/win_capture.rs`, `src/backend/capture.rs`)**：桌面静止且光标未变时零拷贝复用缓存帧，补齐首帧 GDI 光标兜底，新增 `Capture::live_geometry` 实时坐标几何暴露，并修复竖屏分辨率被过度压扁的问题。
+- **KnownFolder 目录解析、`.lnk` 索引缓存与 SAPI 抢占播报 (`src/backend/win_open.rs`, `src/readback*`)**：使用 `SHGetKnownFolderPath` 兼容 OneDrive/自定义目录并提供 60s 快捷方式内存缓存；Windows SAPI 升级为单专用常驻 COM 线程，新播报即时打断旧播报并支持指定播放设备与播报状态查询。
+
+### 端到端隐私遮罩、异步帧流水线与任务历史 (`src/history.rs`, `src/llm/stream.rs`, `src/llm/agent.rs`)
+- **全链路像素级敏感区涂黑与密码管理器暂停**：主视觉模型帧与 Grounder 干净帧均先通过 `mask_sensitive_rects` 涂黑密码框再编码发送，并由 `spawn_blocking` 异步卸载编解码负载；检测到敏感密码管理器时暂停上传并安全交还人工接管。
+- **动作后帧同步与本地脱敏任务历史 (`src/history.rs`)**：动作后等待新帧避免画树时序撕裂，自动将每次任务的步数、Token、预估费用、耗时与结果摘要脱敏落盘至 `history.jsonl`（滚动保留最近 500 条）。
+
+### 商业桌面 Pro 交互体验 (`src/ink.rs`, `src/tray.rs`, `src/bar.rs`)
+- **透明画布 TTL 自动过期与收起态一键清画布**：支持为透明标注设置默认 TTL 自动清理，收起态悬浮条与系统托盘右键菜单均支持一键清空桌面标注与快捷切换 Drive / Guide / Dry-run 三种模式。
+- **任务历史抽屉、60s 高危确认自动拒绝与输入框历史回溯**：悬浮条新增任务历史面板（支持状态/费用卡片、复制与再次执行）；高危确认横幅增加 60 秒 Fail-Safe 自动拒绝倒计时；输入框支持 `↑` / `↓` 键快速回溯历史指令。
+
+## v0.14.0 (2026-12-21) — 商业化发布基建、安全底座加固、多模型引擎升级与全面品牌统一
+
+### 商业发布、Windows 安装包、自更新与开源合规 (`src/update.rs`, `packaging/`, `.github/workflows/release-windows.yml`, `LICENSE`, `THIRD_PARTY_NOTICES.txt`)
+- **修复并升级自更新链路 (`src/update.rs`)**：统一 Windows 安装包产物命名为 `Landdive-{version}-x86_64-setup.exe`（兼容匹配 `SHA256SUMS` 与 `SHA256SUMS.txt`），静默升级参数升级为 `/WAITPID={pid}` + `/RESTARTLANDDIVE=1`，HTTP `User-Agent` 统一为 `landdive/{version}`，主推 `LANDDIVE_NO_AUTO_UPDATE` / `LANDDIVE_UPDATE_URL` 并兼容回退读取旧 `FREEFALL_*`，预留 `SHA256SUMS.minisig` 离线签名清单检测钩子与明确日志，全面清理 `--check-update` / `--update` 品牌文案。
+- **嵌入 Windows Application Manifest (`packaging/landdive.manifest`, `packaging/landdive.rc`)**：声明 `requestedExecutionLevel="asInvoker"`、Windows 10/11 `supportedOS`、`dpiAware=true/pm`、`dpiAwareness=PerMonitorV2` 与 `longPathAware=true`，由 `embed-resource` 编译期直接内嵌进 `landdive.exe`。
+- **全新商业 Windows 安装包与发布流水线 (`packaging/windows/landdive.iss`, `packaging/windows/render-manifests.py`, `.github/workflows/release-windows.yml`)**：采用全新独立 `AppId` GUID，支持英/简中双语向导、桌面快捷方式、开机自动启动与 PATH 注册；`[Code]` 段真正实现 `/WAITPID=<pid>` 进程退出轮询等待与 `/RESTARTLANDDIVE=1` 自动重启，预留 Azure Trusted Signing / SignTool 代码签名位；重写面向 Landdive 的 WinGet + Scoop 清单渲染脚本；新增 Tag `v*` 自动测试、瘦身构建、条件签名、打包与发布 GitHub Release 工作流。
+- **开源合规声明 (`LICENSE`, `THIRD_PARTY_NOTICES.txt`)**：完整保留上游 `colonelpanic8/freefall` (`Copyright (c) 2026 Ivan Malison`) MIT 版权并追加 `Copyright (c) 2026 Landdive Contributors`，提供涵盖 `ring`、`webpki-roots`、`tiny-skia`、`clipboard-win`、`eframe`/`egui` 等 Windows 构建关键依赖的完整第三方许可声明。
+
+### 多模型协议引擎、成本熔断与预设升级 (`src/llm/*`)
+- **协议健壮性与推理模型兼容**：修复 `trim_history` 角色交替导致的 Anthropic HTTP 400 与 Gemini 连续同角色合并；三协议支持 HTTP 429/5xx 指数退避重试（尊重 `Retry-After`）；兼容 OpenAI `o1`/`o3`/`o4-mini`/`gpt-5`（`max_completion_tokens`）、Anthropic System Prompt Caching 及 Gemini 思维链过滤与 `2.5-pro` 参数；探测图升级为 `64×64`。
+- **Token/费用统计与预算/死循环熔断**：新增 `LlmUsage` 统计与 USD 费用估算，默认 `max_steps` 收敛至 `25`，支持 `max_budget_usd` 预算上限与连续无进展自动熔断；向 Grounder 传递无污染原图并支持 `[0, 1000]` 归一化坐标系。
+- **厂商预设升级与安全加固**：新增 `landdive-cloud`（托管网关预留）、`doubao`（火山方舟）、`kimi`（Moonshot Vision），移除 `skydive` 预设引导；Gemini Live 移除 URL 明文 `?key=` 改用 `x-goog-api-key` 请求头并补全动作工具集；强化 `safety.rs` LOLBins 拦截与 `Debug` 密钥脱敏。
+
+### 安全底座、体积瘦身与 Windows 底层止血 (`Cargo.toml`, `src/secrets.rs`, `src/license.rs`, `src/config.rs`, `src/output.rs`, `src/backend/*`)
+- **Windows DPAPI 静态加密与脱敏**：API Key 落盘前自动经 Win32 `CryptProtectData` 加密为 `dpapi:...` 密文，启动透明解密并支持从旧 `%APPDATA%\freefall\config.toml` 自动迁移；运行日志与崩溃报告落盘强制脱敏；移除顶层 `deny_unknown_fields` 并增加 `schema_version`。
+- **Open-Core 离线授权与体积瘦身**：新增 `src/license.rs`（基于 `ring` Ed25519 离线验签的 `Free`/`Pro`/`Team`/`Enterprise` 权益底座）与 `src/brand.rs` 品牌常量中心；启用 `[profile.release]` 体积瘦身配置并裁剪非默认可选依赖。
+- **Windows 底层输入与安全加固**：新增 UIPI 提权窗口探测阻断、长中文/多行文本无痕剪贴板粘贴（规避污染 Win+V 历史）、`win_open` 严格 URI 白名单与高危脚本黑名单、`GlobalEscStop` 永锁修复。
+
+### 桌面 UI/UX 与全中文品牌统一 (`src/bar.rs`, `src/tray.rs`, `src/overlay.rs`, `src/single_instance.rs`)
+- **首启体验与交互加固**：首次启动未配置模型时自动展开中文新手引导卡片与隐私告知；高危操作确认弹窗支持托盘隐藏态自动唤出与全中文化；日志队列设置 1000 条上限防长会话内存膨胀。
+- **品牌清理与商业设置项**：彻底清理悬浮条、托盘、透明画布窗口类（`LanddiveOverlayWindow`）与单实例提示中的 `Freefall` / `Skydive` 残留；设置页开放 Windows「窗口始终置顶」「开机自动启动」与「版本与授权 (Free / Pro)」入口。
+
 ## v0.9.1 (2026-12-19) — 极简全中文界面重塑、热切换模型、视觉连通实测与一键打开 QQ/微信
 
 ### 重大 Bug 修复（按 `poteto-engineering-governance` 全部转化为永久属性测试）

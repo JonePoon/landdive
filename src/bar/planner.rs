@@ -9,22 +9,22 @@ fn review_timing(
     mark_debounced: &mut bool,
 ) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Review every").size(12.0).color(p.muted));
+        ui.label(RichText::new("复查间隔").size(12.0).color(p.muted));
         *mark_debounced |= ui
             .add(
                 egui::DragValue::new(interval)
                     .range(PLANNER_INTERVAL)
                     .update_while_editing(false)
-                    .suffix(" s"),
+                    .suffix(" 秒"),
             )
-            .on_hover_text("Drag or type 5–3600 seconds. Changes apply live.")
+            .on_hover_text("拖动或输入 5–3600 秒，修改实时生效。")
             .changed();
         for (secs, label) in [
-            (5, "5 s"),
-            (15, "15 s"),
-            (30, "30 s"),
-            (60, "1 min"),
-            (300, "5 min"),
+            (5, "5 秒"),
+            (15, "15 秒"),
+            (30, "30 秒"),
+            (60, "1 分钟"),
+            (300, "5 分钟"),
         ] {
             if ui.selectable_value(interval, secs, label).changed() {
                 *save_immediate = true;
@@ -34,11 +34,11 @@ fn review_timing(
     *save_immediate |= ui
         .checkbox(
             reports,
-            "Review sooner when Skydive reports progress (5 s minimum)",
+            "在 Skydive 汇报进展时提前复查（最短间隔 5 秒）",
         )
         .changed();
     ui.label(
-        RichText::new("Timing changes apply live. For a fixed interval, turn off earlier reviews. Typed corrections still take effect immediately.")
+        RichText::new("时间调整实时生效。如需固定间隔，请关闭提前复查；手动输入的纠正指令仍会立即生效。")
             .size(12.0)
             .color(p.muted),
     );
@@ -53,19 +53,19 @@ impl BarApp {
         let mut edit = false;
         ui.horizontal(|ui| {
             edit = ui
-                .link(RichText::new("Planner").size(12.0).strong().color(p.accent))
-                .on_hover_text("Open the Planner pane")
+                .link(RichText::new("规划器").size(12.0).strong().color(p.accent))
+                .on_hover_text("打开规划器面板")
                 .clicked();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.planner_pause_button(ui, status.paused);
-                let interval = format!("{} s", status.interval_seconds);
+                let interval = format!("{} 秒", status.interval_seconds);
                 let hint = if status.review_on_report {
-                    "Reports can trigger earlier reviews."
+                    "收到进展汇报时可提前触发复查。"
                 } else {
-                    "Reports wait for the scheduled review."
+                    "进展汇报将等待下一次定时复查。"
                 };
                 edit |= action_button(ui, &p, &interval, p.ghost_tint(), true, ButtonSpec::CHIP)
-                    .on_hover_text(format!("Review every {interval}. {hint} Click to change."))
+                    .on_hover_text(format!("每 {interval} 复查一次。{hint} 点击修改。"))
                     .clicked();
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let latest = status.activity.as_ref().and_then(|activity| {
@@ -97,16 +97,16 @@ impl BarApp {
     ) {
         let planner = &mut self.state.settings.planner;
         ui.label(
-            RichText::new("A parent Codex model receives your text, reviews shared frames and directs Skydive. Each turn uses additional account quota.")
+            RichText::new("上层 Codex 规划模型会接收你的文字指令、定期审阅共享画面并指导 Skydive 执行。每轮复查会消耗额外的账号额度。")
                 .size(12.5)
                 .color(p.text),
         );
         ui.horizontal(|ui| {
-            if toggle_chip(ui, p, &mut planner.enabled, "Direct Skydive", true, false).clicked() {
+            if toggle_chip(ui, p, &mut planner.enabled, "启用规划器指导", true, false).clicked() {
                 *save_immediate = true;
             }
             ui.label(
-                RichText::new("Mode, model and prompt apply on the next connection.")
+                RichText::new("模式、模型、加速与提示词将在下次连接时生效。")
                     .size(12.0)
                     .color(p.muted),
             );
@@ -114,15 +114,38 @@ impl BarApp {
         *save_immediate |= ui
             .checkbox(
                 &mut planner.use_audio_settings,
-                "Use normal microphone, system audio and wake settings in planner mode",
+                "规划器模式下沿用常规麦克风、系统音频与唤醒词设置",
             )
-            .on_hover_text("Leave off to start with text only. You can still opt in before connecting. Audio goes to Skydive only.")
+            .on_hover_text("保持关闭则以纯文字模式启动，连接前仍可手动开启；音频仅发送给 Skydive。")
             .changed();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Model").size(12.0).color(p.muted));
+            ui.label(RichText::new("模型").size(12.0).color(p.muted));
             *mark_debounced |= ui
                 .add(TextEdit::singleline(&mut planner.model).desired_width(175.0))
                 .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("推理强度").size(12.0).color(p.muted));
+            *mark_debounced |= ui
+                .add(
+                    TextEdit::singleline(&mut planner.reasoning_effort)
+                        .desired_width(70.0)
+                        .hint_text("low"),
+                )
+                .on_hover_text(
+                    "支持的取值取决于所选模型，例如 low、medium、high 或 xhigh。",
+                )
+                .changed();
+            let mut fast = planner.fast_mode();
+            if toggle_chip(ui, p, &mut fast, "极速加速 (Fast)", true, false)
+                .on_hover_text(
+                    "为规划器轮次启用优先处理通道：响应更快，但会消耗更多 Codex 额度。",
+                )
+                .clicked()
+            {
+                planner.set_fast_mode(fast);
+                *save_immediate = true;
+            }
         });
         review_timing(
             ui,
@@ -133,7 +156,7 @@ impl BarApp {
             mark_debounced,
         );
         ui.label(
-            RichText::new("Persistent meta prompt for the parent")
+            RichText::new("规划器持久化元提示词")
                 .size(12.0)
                 .color(p.muted),
         );
@@ -143,11 +166,11 @@ impl BarApp {
                     .font(FontId::proportional(12.5))
                     .desired_rows(3)
                     .desired_width(f32::INFINITY)
-                    .hint_text("Priorities, milestones or lessons from earlier attempts…"),
+                    .hint_text("填写优先级、阶段目标或此前尝试的经验教训…"),
             )
             .changed();
         ui.label(
-            RichText::new("Open Planner during a session to follow directives and reports.")
+            RichText::new("会话期间可打开「规划器」面板实时查看指令与进展汇报。")
                 .size(12.0)
                 .color(p.muted),
         );
@@ -166,19 +189,19 @@ impl BarApp {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Planner").size(14.0).strong().color(p.text));
+                    ui.label(RichText::new("规划器").size(14.0).strong().color(p.text));
                     if let Some(status) = &self.state.planner_status {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             self.planner_pause_button(ui, status.paused);
                             defaults = action_button(
                                 ui,
                                 &p,
-                                "Defaults",
+                                "默认设置",
                                 p.ghost_tint(),
                                 true,
                                 ButtonSpec::CHIP,
                             )
-                            .on_hover_text("Model, meta prompt and audio for the next connection")
+                            .on_hover_text("配置下次连接使用的模型、元提示词与音频选项")
                             .clicked();
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.add(
@@ -192,9 +215,9 @@ impl BarApp {
                         });
                     } else {
                         let label = if self.state.live_planner == Some(true) {
-                            "Connecting…"
+                            "正在连接…"
                         } else {
-                            "For the next connection"
+                            "将在下次连接生效"
                         };
                         ui.label(RichText::new(label).size(12.0).color(p.muted));
                     }
@@ -271,9 +294,9 @@ impl BarApp {
 
     fn planner_pause_button(&self, ui: &mut egui::Ui, paused: bool) {
         let (label, command) = if paused {
-            ("Resume", "/planner resume")
+            ("继续", "/planner resume")
         } else {
-            ("Pause", "/planner pause")
+            ("暂停", "/planner pause")
         };
         if action_button(
             ui,
@@ -328,26 +351,26 @@ fn activity_ui(ui: &mut egui::Ui, p: &Palette, activity: &crate::session::Planne
         .max_height(180.0)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            row(ui, "Goal", &activity.goal, p.muted);
+            row(ui, "目标", &activity.goal, p.muted);
             if let Some(update) = &activity.latest_update {
-                row(ui, "Latest input", update, p.muted);
+                row(ui, "最新输入", update, p.muted);
             }
             let mut dispatch = |label: &str, msg: &crate::session::PlannerMessage| {
                 let (receipt, color) = if msg.accepted {
-                    ("received", p.ok)
+                    ("已接收", p.ok)
                 } else {
-                    ("awaiting receipt", p.amber)
+                    ("等待回执", p.amber)
                 };
                 row(ui, &format!("{label} · {receipt}"), &msg.text, color);
             };
             if let Some(directive) = &activity.directive {
                 dispatch(
-                    &format!("Directive #{}", activity.directive_number),
+                    &format!("指令 #{}", activity.directive_number),
                     directive,
                 );
             }
             if let Some(message) = &activity.message {
-                dispatch("Message", message);
+                dispatch("消息", message);
             }
             for report in &activity.reports {
                 row(
@@ -445,9 +468,14 @@ mod tests {
         app.state.expanded = true;
         click(&mut app, &ctx, "规划器");
         assert_eq!(app.state.pane, Some(BarPane::Planner));
-        click(&mut app, &ctx, "Direct Skydive");
+        click(&mut app, &ctx, "启用规划器指导");
         assert!(app.state.base_opts.planner_enabled());
         assert!(!app.state.session_options(None).mic());
+        click(&mut app, &ctx, "极速加速 (Fast)");
+        let saved_fast = ConfigFile::load_from_path(&path)?;
+        let saved_planner = saved_fast.planner.as_ref().unwrap();
+        assert!(saved_planner.fast_mode());
+        assert_eq!(saved_planner.request_service_tier(), Some("priority"));
         app.state
             .apply_event(SessionEvent::State(ConnectionState::Connected));
         app.state.apply_event(SessionEvent::Planner(PlannerStatus {
@@ -477,7 +505,7 @@ mod tests {
                 },
             )));
         let frame = draw(&mut app, &ctx, vec![]);
-        for label in ["Directive #2 · received", "Skydive · #1"] {
+        for label in ["指令 #2 · 已接收", "Skydive · #1"] {
             assert!(
                 frame.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Text(text) if text.galley.text().contains(label)
@@ -487,7 +515,7 @@ mod tests {
             );
         }
         while actions.try_recv().is_ok() {}
-        click(&mut app, &ctx, "15 s");
+        click(&mut app, &ctx, "15 秒");
         assert!(matches!(
             actions.try_recv(),
             Ok(BarAction::PlannerReview(ReviewChange::IntervalSeconds(15)))
@@ -496,15 +524,15 @@ mod tests {
             .apply_event(SessionEvent::PlannerReview(ReviewChange::IntervalSeconds(
                 15,
             )));
-        click(&mut app, &ctx, "1 min");
+        click(&mut app, &ctx, "1 分钟");
         let saved = ConfigFile::load_from_path(&path)?;
         assert_eq!(saved.planner.unwrap().interval_seconds, 60);
         while actions.try_recv().is_ok() {}
-        click(&mut app, &ctx, "Pause");
+        click(&mut app, &ctx, "暂停");
         assert!(
             matches!(actions.try_recv(), Ok(BarAction::SendText(cmd)) if cmd == "/planner pause")
         );
-        click(&mut app, &ctx, "Defaults");
+        click(&mut app, &ctx, "默认设置");
         assert_eq!(app.state.pane, Some(BarPane::Settings));
         assert_eq!(app.state.settings.tab, SettingsTab::Planner);
         Ok(())

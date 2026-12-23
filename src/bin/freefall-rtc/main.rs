@@ -5,7 +5,10 @@
 mod audio;
 
 use std::io::{self, Read, Write};
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -13,6 +16,7 @@ use bytes::Bytes;
 use landdive::frame::{
     IncomingPacket, MAX_MEDIA_PACKET_SIZE, RawFrameRef, RawPixelFormat, classify_packet,
 };
+use freefall::ice::{IceState, IceTracker};
 use jpeg_decoder::{Decoder, PixelFormat};
 use openh264::OpenH264API;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Profile};
@@ -24,6 +28,7 @@ use webrtc::api::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS, MediaEngine};
 use webrtc::api::{API, APIBuilder, setting_engine::SettingEngine};
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 use webrtc::interceptor::registry::Registry;
 use webrtc::media::Sample;
 use webrtc::peer_connection::RTCPeerConnection;
@@ -42,6 +47,37 @@ fn send(value: Value) {
 
 fn log(message: impl AsRef<str>) {
     send(json!({"kind":"log", "message":message.as_ref()}));
+}
+
+fn emit_after_offer_with(offer_sent: &AtomicBool, event: Value, emit: impl FnOnce(Value)) {
+    if offer_sent.load(Ordering::Acquire) {
+        emit(event);
+    }
+}
+
+fn emit_after_offer(offer_sent: &AtomicBool, event: Value) {
+    emit_after_offer_with(offer_sent, event, send);
+}
+
+fn map_ice_state(state: RTCIceConnectionState) -> Option<IceState> {
+    match state {
+        RTCIceConnectionState::New => Some(IceState::New),
+        RTCIceConnectionState::Checking => Some(IceState::Checking),
+        RTCIceConnectionState::Connected => Some(IceState::Connected),
+        RTCIceConnectionState::Completed => Some(IceState::Completed),
+        RTCIceConnectionState::Disconnected => Some(IceState::Disconnected),
+        RTCIceConnectionState::Failed => Some(IceState::Failed),
+        RTCIceConnectionState::Closed => Some(IceState::Closed),
+        RTCIceConnectionState::Unspecified => None,
+    }
+}
+
+fn ice_state_events(tracker: &mut IceTracker, state: IceState) -> Vec<Value> {
+    let mut events = vec![json!({"kind":"ice_state", "state":state.as_str()})];
+    if let Some(diagnostic) = tracker.update_state(state) {
+        events.push(json!({"kind":"log", "message":diagnostic}));
+    }
+    events
 }
 
 fn read_message(reader: &mut impl Read) -> Result<Option<Vec<u8>>> {
@@ -308,11 +344,18 @@ async fn run(
             log(format!("[RTC] Channel error: {err}"));
         })
     }));
-    pc.on_peer_connection_state_change(Box::new(|state| {
+    let offer_sent = Arc::new(AtomicBool::new(false));
+    let ice = Arc::new(Mutex::new(IceTracker::default()));
+    let offer_sent_for_pc = Arc::clone(&offer_sent);
+    pc.on_peer_connection_state_change(Box::new(move |state| {
+        let offer_sent = Arc::clone(&offer_sent_for_pc);
         Box::pin(async move {
-            log(format!("[RTC] {state}"));
+            emit_after_offer(
+                &offer_sent,
+                json!({"kind":"log", "message":format!("[RTC] {state}")}),
+            );
             if state == RTCPeerConnectionState::Failed {
-                send(json!({"kind":"dc_closed"}));
+                emit_after_offer(&offer_sent, json!({"kind":"dc_closed"}));
             }
         })
     }));
@@ -326,10 +369,12 @@ async fn run(
         .await
         .context("missing local offer")?;
     send(json!({"kind":"offer","sdp":offer.sdp}));
+    offer_sent.store(true, Ordering::Release);
     let mut reader = io::stdin().lock();
     let answer: Value =
         serde_json::from_slice(&read_message(&mut reader)?.context("missing answer")?)?;
     let sdp = answer["sdp"].as_str().context("expected SDP answer")?;
+    ice.lock().unwrap().record_remote_sdp(sdp);
     let answer = RTCSessionDescription::answer(sdp.to_string())?;
     #[cfg(any(target_os = "linux", windows))]
     let audio = match sound.negotiate(audio, &answer) {
@@ -339,6 +384,20 @@ async fn run(
             return Ok(());
         }
     };
+    let ice_for_cb = Arc::clone(&ice);
+    let offer_sent_for_ice = Arc::clone(&offer_sent);
+    pc.on_ice_connection_state_change(Box::new(move |state| {
+        let ice = Arc::clone(&ice_for_cb);
+        let offer_sent = Arc::clone(&offer_sent_for_ice);
+        Box::pin(async move {
+            if let Some(ice_state) = map_ice_state(state) {
+                let events = ice_state_events(&mut ice.lock().unwrap(), ice_state);
+                for event in events {
+                    emit_after_offer(&offer_sent, event);
+                }
+            }
+        })
+    }));
     pc.set_remote_description(answer).await?;
 
     let mut encoder = FrameEncoder::new()?;
@@ -730,6 +789,121 @@ mod tests {
         assert!(!h264_jpeg_2.is_empty());
         assert_eq!(codec.conversions, 3);
         assert_eq!(codec.cache_hits, 26);
+        Ok(())
+    }
+
+    #[test]
+    fn ice_state_events_stay_silent_on_healthy_and_log_on_failure() {
+        let mut tracker = IceTracker::default();
+        tracker.record_remote_sdp(concat!(
+            "a=candidate:1 1 udp 2130706431 198.51.100.10 54321 typ host\r\n",
+            "a=candidate:2 1 TCP 1518280447 198.51.100.10 443 typ host tcptype passive\r\n",
+        ));
+
+        for state in [
+            RTCIceConnectionState::New,
+            RTCIceConnectionState::Checking,
+            RTCIceConnectionState::Connected,
+            RTCIceConnectionState::Completed,
+            RTCIceConnectionState::Closed,
+        ] {
+            let mapped = map_ice_state(state).unwrap();
+            let events = ice_state_events(&mut tracker, mapped);
+            assert_eq!(
+                events,
+                vec![json!({"kind": "ice_state", "state": mapped.as_str()})],
+                "healthy state {state} must emit only silent ice_state"
+            );
+        }
+        assert_eq!(map_ice_state(RTCIceConnectionState::Unspecified), None);
+
+        // Failure after a prior Connected state logs concisely without a passive-TCP hint.
+        let post_connect_fail = ice_state_events(&mut tracker, IceState::Failed);
+        assert_eq!(
+            post_connect_fail,
+            vec![
+                json!({"kind": "ice_state", "state": "failed"}),
+                json!({"kind": "log", "message": "[RTC] ICE failed"}),
+            ]
+        );
+
+        // Failure before ever connecting logs the passive-TCP / --ui workaround hint.
+        let mut failing = IceTracker::default();
+        failing.record_remote_sdp(concat!(
+            "a=candidate:1 1 udp 2130706431 198.51.100.10 54321 typ host\r\n",
+            "a=candidate:2 1 tcp 1518280447 198.51.100.10 443 typ host tcptype passive\r\n",
+        ));
+        assert_eq!(
+            ice_state_events(&mut failing, IceState::Checking),
+            vec![json!({"kind": "ice_state", "state": "checking"})]
+        );
+        let failed = ice_state_events(&mut failing, IceState::Failed);
+        assert_eq!(failed.len(), 2);
+        assert_eq!(failed[0], json!({"kind": "ice_state", "state": "failed"}));
+        assert_eq!(failed[1]["kind"], "log");
+        let msg = failed[1]["message"].as_str().unwrap();
+        assert!(msg.starts_with("[RTC] ICE failed"));
+        assert!(msg.contains("UDP only"));
+        assert!(msg.contains("--ui"));
+        assert!(msg.contains("Chromium"));
+    }
+
+    #[tokio::test]
+    async fn offer_first_framing_suppresses_callbacks_until_offer_is_emitted() -> Result<()> {
+        let emitted = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let offer_sent = Arc::new(AtomicBool::new(false));
+        let (api, _, h264) = rtc_api(SettingEngine::default())?;
+        let pc = api.new_peer_connection(Default::default()).await?;
+        let _video = add_track(&pc, h264, "screen", RTCRtpTransceiverDirection::Sendonly).await?;
+
+        let emitted_cb = Arc::clone(&emitted);
+        let offer_sent_cb = Arc::clone(&offer_sent);
+        pc.on_peer_connection_state_change(Box::new(move |state| {
+            let emitted = Arc::clone(&emitted_cb);
+            let offer_sent = Arc::clone(&offer_sent_cb);
+            Box::pin(async move {
+                emit_after_offer_with(
+                    &offer_sent,
+                    json!({"kind": "log", "message": format!("[RTC] {state}")}),
+                    |v| emitted.lock().unwrap().push(v),
+                );
+            })
+        }));
+
+        // Even if a pre-offer callback fires before offer is sent, nothing is emitted.
+        emit_after_offer_with(
+            &offer_sent,
+            json!({"kind": "log", "message": "[RTC] early"}),
+            |v| emitted.lock().unwrap().push(v),
+        );
+        assert!(emitted.lock().unwrap().is_empty());
+
+        let mut gathering = pc.gathering_complete_promise().await;
+        pc.set_local_description(pc.create_offer(None).await?)
+            .await?;
+        let _ = time::timeout(Duration::from_secs(5), gathering.recv()).await;
+        let offer = pc
+            .local_description()
+            .await
+            .context("missing local offer")?;
+
+        emitted
+            .lock()
+            .unwrap()
+            .push(json!({"kind": "offer", "sdp": offer.sdp}));
+        offer_sent.store(true, Ordering::Release);
+
+        // Post-offer ICE state events are allowed through after the offer line.
+        let mut tracker = IceTracker::default();
+        for event in ice_state_events(&mut tracker, IceState::Checking) {
+            emit_after_offer_with(&offer_sent, event, |v| emitted.lock().unwrap().push(v));
+        }
+
+        pc.close().await?;
+
+        let lines = emitted.lock().unwrap();
+        assert_eq!(lines[0]["kind"], "offer");
+        assert!(lines[1..].iter().any(|v| v["kind"] == "ice_state"));
         Ok(())
     }
 }

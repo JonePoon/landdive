@@ -2,19 +2,20 @@
 #define LANDDIVE_VERSION_MAJOR 0
 #endif
 #ifndef LANDDIVE_VERSION_MINOR
-#define LANDDIVE_VERSION_MINOR 9
+#define LANDDIVE_VERSION_MINOR 16
 #endif
 #ifndef LANDDIVE_VERSION_PATCH
-#define LANDDIVE_VERSION_PATCH 1
+#define LANDDIVE_VERSION_PATCH 0
 #endif
 #ifndef LANDDIVE_VERSION_STRING
-#define LANDDIVE_VERSION_STRING 0.9.1
+#define LANDDIVE_VERSION_STRING 0.16.0
 #endif
 
 #define LANDDIVE_STR_(x) #x
 #define LANDDIVE_STR(x) LANDDIVE_STR_(x)
 
 1 ICON "landdive.ico"
+1 24 "landdive.manifest"
 
 1 VERSIONINFO
 FILEVERSION LANDDIVE_VERSION_MAJOR,LANDDIVE_VERSION_MINOR,LANDDIVE_VERSION_PATCH,0
@@ -33,7 +34,7 @@ BEGIN
             VALUE "FileDescription", "Landdive (LDive) - Windows Multi-LLM Visual Desktop Agent"
             VALUE "FileVersion", LANDDIVE_STR(LANDDIVE_VERSION_STRING)
             VALUE "InternalName", "landdive.exe"
-            VALUE "LegalCopyright", "MIT License"
+            VALUE "LegalCopyright", "Copyright (c) 2026 Landdive Contributors; Portions Copyright (c) 2026 Ivan Malison (MIT License)"
             VALUE "OriginalFilename", "landdive.exe"
             VALUE "ProductName", "Landdive (LDive)"
             VALUE "ProductVersion", LANDDIVE_STR(LANDDIVE_VERSION_STRING)

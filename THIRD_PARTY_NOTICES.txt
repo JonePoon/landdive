@@ -1,0 +1,155 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+Landdive (LDive) — Windows Distribution
+
+Landdive incorporates and depends upon open-source software components. The
+following notices and license attributions are provided for compliance with the
+licensing terms of upstream projects and third-party Rust crates bundled into
+Windows release binaries.
+
+================================================================================
+1. UPSTREAM PROJECT ATTRIBUTIONS
+================================================================================
+
+1.1 colonelpanic8/freefall
+- Repository: https://github.com/colonelpanic8/freefall
+- License: MIT License
+- Copyright (c) 2026 Ivan Malison
+- Scope: Native Rust Windows client architecture, floating control bar, DXGI
+  screen capture foundation, and Win32 click-through ink overlay base.
+- Full MIT License text is included in LICENSE alongside this notice.
+
+1.2 walidboulanouar/freefall (Architectural Inspiration)
+- Repository: https://github.com/walidboulanouar/freefall
+- License: MIT License
+- Scope: Multi-LLM provider architecture concepts, Drive/Guide/Dry-run safety
+  mode taxonomy, and Windows UI Automation grounding concepts.
+
+================================================================================
+2. KEY THIRD-PARTY CRATES WITH SPECIFIC ATTRIBUTION / LICENSE TERMS
+================================================================================
+
+2.1 ring (0.17.14)
+- Repository: https://github.com/briansmith/ring
+- License: Apache-2.0 AND ISC AND OpenSSL-style (BoringSSL / OpenSSL heritage)
+- Copyright (c) 2015-2025 Brian Smith
+- Portions Copyright (c) Google Inc. (BoringSSL) and The OpenSSL Project.
+- Used for: TLS cryptography via rustls and Ed25519 offline license verification.
+
+ISC License (ring portions):
+  Permission to use, copy, modify, and/or distribute this software for any
+  purpose with or without fee is hereby granted, provided that the above
+  copyright notice and this permission notice appear in all copies.
+
+  THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+  WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+  MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY
+  SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER
+  RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
+  NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE
+  USE OR PERFORMANCE OF THIS SOFTWARE.
+
+--------------------------------------------------------------------------------
+
+2.2 webpki-roots (0.26.11, 1.0.12)
+- Repository: https://github.com/rustls/webpki-roots
+- License: CDLA-Permissive-2.0
+- Source Data: Mozilla CA Certificate Program (NSS)
+- Used for: Bundled TLS root CA certificates for rustls / reqwest / WebSocket.
+- License URL: https://cdla.dev/permissive-2-0/
+
+--------------------------------------------------------------------------------
+
+2.3 tiny-skia (0.12.0)
+- Repository: https://github.com/linebender/tiny-skia
+- License: BSD-3-Clause
+- Copyright (c) 2020 Yevhenii Reizner; derived from Skia (Copyright Google Inc.).
+- Used for: Pure-Rust 2D software rasterizer for click-through ink overlay.
+
+BSD 3-Clause License (tiny-skia):
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions are met:
+  1. Redistributions of source code must retain the above copyright notice,
+     this list of conditions and the following disclaimer.
+  2. Redistributions in binary form must reproduce the above copyright notice,
+     this list of conditions and the following disclaimer in the documentation
+     and/or other materials provided with the distribution.
+  3. Neither the name of the copyright holder nor the names of its contributors
+     may be used to endorse or promote products derived from this software
+     without specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+  AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+  ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+  LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+  CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+  SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+  INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+  CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+  ARISING IN ANY WAY OUT OF THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+--------------------------------------------------------------------------------
+
+2.4 clipboard-win (5.5.0)
+- Repository: https://github.com/DoumanAsh/clipboard-win
+- License: BSL-1.0 (Boost Software License 1.0)
+- Copyright (c) DoumanAsh
+- Used for: Native Windows clipboard access via egui-winit / arboard.
+
+Boost Software License - Version 1.0 - August 17th, 2003:
+  Permission is hereby granted, free of charge, to any person or organization
+  obtaining a copy of the software and accompanying documentation covered by
+  this license (the "Software") to use, reproduce, display, distribute,
+  execute, and transmit the Software, and to prepare derivative works of the
+  Software, and to permit third-parties to whom the Software is furnished to do
+  so, all subject to the following:
+
+  The copyright notices in the Software and this entire statement, including
+  the above license grant, this restriction and the following disclaimer, must
+  be included in all copies of the Software, in whole or in part, and all
+  derivative works of the Software, unless such copies or derivative works are
+  solely in the form of machine-executable object code generated by a source
+  language processor.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE, TITLE AND NON-INFRINGEMENT. IN NO EVENT
+  SHALL THE COPYRIGHT HOLDERS OR ANYONE DISTRIBUTING THE SOFTWARE BE LIABLE FOR
+  ANY DAMAGES OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT OR OTHERWISE,
+  ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  DEALINGS IN THE SOFTWARE.
+
+================================================================================
+3. OTHER CORE WINDOWS BUILD DEPENDENCIES (MIT / APACHE-2.0)
+================================================================================
+
+The following primary crates (and their transitive dependencies) included in
+Landdive's default Windows build are licensed under MIT and/or Apache-2.0
+(or dual-licensed MIT OR Apache-2.0):
+
+- eframe / egui / egui-winit (0.38.0) — MIT OR Apache-2.0 (Emil Ernerfeldt & egui contributors)
+- cosmic-text (0.19.0) — MIT OR Apache-2.0 (System76 / pop-os)
+- winit (0.30.13) — Apache-2.0
+- windows (0.62.2) / windows-sys (0.61.2) — MIT OR Apache-2.0 (Microsoft Corporation)
+- tokio (1.54.2) / tokio-util — MIT
+- reqwest (0.12.28) — MIT OR Apache-2.0
+- rustls (0.23.49) — Apache-2.0 OR ISC OR MIT
+- tokio-tungstenite (0.29.0) — MIT
+- serde (1.0.230) / serde_json / toml — MIT OR Apache-2.0
+- clap (4.6.10) — MIT OR Apache-2.0
+- sha2 (0.10.9) / base64 (0.22) — MIT OR Apache-2.0
+- image (0.25.10) — MIT OR Apache-2.0
+- cpal (0.18.2) / hound (3.5) — Apache-2.0
+- enigo (0.6.1) — MIT
+- xcap (0.10.1) — Apache-2.0
+- tract-onnx (0.22.6) — MIT OR Apache-2.0
+- anyhow (1) / bytes (1) / uuid (1) / tempfile (3) — MIT OR Apache-2.0
+
+Optional `skydive-rtc` feature dependencies (NOT included in default Windows
+`landdive.exe` releases):
+- openh264 — BSD-2-Clause (Cisco Systems)
+- opus — BSD-3-Clause (Xiph.Org Foundation)
+- webrtc — MIT OR Apache-2.0
+
+For the complete exact dependency graph and crate versions, refer to `Cargo.lock`
+in the Landdive source repository: https://github.com/JonePoon/landdive

@@ -1,24 +1,57 @@
 //! Optional local speech for labels only. App text is never read aloud.
-use std::{
-    process::Stdio,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
-use tokio::{io::AsyncWriteExt, sync::broadcast, task::JoinHandle, time::timeout};
+use anyhow::Result;
+#[cfg(not(windows))]
+use anyhow::ensure;
+use tokio::{sync::watch, task::JoinHandle, time::timeout};
 
-use crate::process::command;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::speak;
 
-async fn pipe(program: &str, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
-    let mut cmd = command(program);
-    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
+#[cfg(not(windows))]
+static SPEAKING_NON_WINDOWS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Returns `true` while the native local TTS engine is actively speaking.
+/// Exposed for future echo-gating / mic suppression during readback.
+#[allow(dead_code)]
+pub fn is_speaking() -> bool {
     #[cfg(windows)]
     {
-        // Always suppress console window flashing for background speech synthesis.
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        windows::is_speaking()
     }
-    let mut proc = cmd.spawn()?;
+    #[cfg(not(windows))]
+    {
+        SPEAKING_NON_WINDOWS.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// Immediately interrupt any active local speech playback.
+pub fn stop_speaking() {
+    #[cfg(windows)]
+    {
+        windows::stop();
+    }
+    #[cfg(not(windows))]
+    {
+        SPEAKING_NON_WINDOWS.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(not(windows))]
+async fn pipe(program: &str, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    use crate::process::command;
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let mut proc = command(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
     let mut stdin = proc.stdin.take().unwrap();
     let (output, ()) = tokio::try_join!(proc.wait_with_output(), async move {
         stdin.write_all(input).await?;
@@ -34,6 +67,15 @@ async fn pipe(program: &str, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(not(windows))]
 async fn speak(text: &str, speaker_device: Option<&str>) -> Result<()> {
+    struct ResetFlag;
+    impl Drop for ResetFlag {
+        fn drop(&mut self) {
+            SPEAKING_NON_WINDOWS.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    SPEAKING_NON_WINDOWS.store(true, std::sync::atomic::Ordering::Release);
+    let _reset = ResetFlag;
+
     let wav = pipe("espeak-ng", &["--stdin", "--stdout"], text.as_bytes()).await?;
     let reader = hound::WavReader::new(std::io::Cursor::new(&wav))?;
     let spec = reader.spec();
@@ -66,63 +108,25 @@ async fn speak(text: &str, speaker_device: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(windows, test))]
-const WINDOWS_SPEAK_SCRIPT: &str = concat!(
-    "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; ",
-    "Add-Type -AssemblyName System.Speech; ",
-    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; ",
-    "try { ",
-    "$t = [Console]::In.ReadToEnd(); ",
-    "if ($t) { ",
-    "$s.Rate = 1; ",
-    "if ($t -match '[\\u4e00-\\u9fff]') { ",
-    "$voices = $s.GetInstalledVoices() | Where-Object { $_.Enabled } | ForEach-Object { $_.VoiceInfo }; ",
-    "$pick = $voices | Where-Object { $_.Culture.Name -eq 'zh-CN' -and $_.Name -match 'Yaoyao|Huihui|Kangkang' } | Select-Object -First 1; ",
-    "if (-not $pick) { $pick = $voices | Where-Object { $_.Culture.Name -like 'zh-CN*' } | Select-Object -First 1 }; ",
-    "if (-not $pick) { $pick = $voices | Where-Object { $_.Name -match 'Yaoyao|Huihui|Kangkang' -or $_.Culture.Name -like 'zh*' } | Select-Object -First 1 }; ",
-    "if ($pick) { try { $s.SelectVoice($pick.Name) } catch {} } ",
-    "}; ",
-    "$s.Speak($t) ",
-    "} ",
-    "} finally { $s.Dispose() }"
-);
-
-/// Speak a short preview utterance immediately using the local system TTS engine.
+/// Speak a short preview utterance immediately using the native local TTS engine (Win32 SAPI COM / espeak-ng).
 pub async fn preview_speak(text: &str) -> Result<()> {
+    preview_speak_on(text, None).await
+}
+
+/// Speak a short preview utterance immediately on a specific speaker output device (or system default when `None`).
+pub async fn preview_speak_on(text: &str, speaker_device: Option<&str>) -> Result<()> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
     let clipped: String = trimmed.chars().take(1000).collect();
-    match timeout(Duration::from_secs(30), speak(&clipped, None)).await {
+    match timeout(Duration::from_secs(30), speak(&clipped, speaker_device)).await {
         Ok(res) => res,
-        Err(_) => anyhow::bail!("语音试听播报超时"),
+        Err(_) => {
+            stop_speaking();
+            anyhow::bail!("语音试听播报超时")
+        }
     }
-}
-
-#[cfg(windows)]
-async fn speak(text: &str, _speaker_device: Option<&str>) -> Result<()> {
-    // Use Windows' built-in SAPI speech synthesizer via PowerShell, passing
-    // UTF-8 label text over stdin so Chinese/Unicode never mojibakes and shell
-    // escaping is never needed.
-    let shell = crate::options::executable("powershell")
-        .or_else(|| crate::options::executable("pwsh"))
-        .ok_or_else(|| anyhow::anyhow!("PowerShell required for local speech on Windows"))?;
-    let shell_str = shell.to_string_lossy();
-    pipe(
-        &shell_str,
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            WINDOWS_SPEAK_SCRIPT,
-        ],
-        text.as_bytes(),
-    )
-    .await?;
-    Ok(())
 }
 
 #[derive(Default)]
@@ -148,44 +152,64 @@ impl Labels {
 
 pub struct Readback {
     labels: Labels,
-    queue: broadcast::Sender<String>,
+    latest: watch::Sender<Option<(u64, String)>>,
+    seq: u64,
     job: JoinHandle<()>,
 }
 
 impl Readback {
     pub fn start(speaker_device: Option<String>) -> Self {
-        let (queue, mut rx) = broadcast::channel::<String>(4);
+        let (latest, mut rx) = watch::channel::<Option<(u64, String)>>(None);
         let job = tokio::spawn(async move {
             loop {
-                match rx.recv().await {
-                    Ok(text) => {
-                        println!("[LOCAL SPEECH] Reading ink label");
-                        match timeout(
-                            Duration::from_secs(120),
-                            speak(&text, speaker_device.as_deref()),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => eprintln!("[LOCAL SPEECH] {e:#}"),
-                            Err(_) => eprintln!("[LOCAL SPEECH] Playback timeout"),
+                if rx.changed().await.is_err() {
+                    break;
+                }
+                loop {
+                    let next = rx.borrow_and_update().clone();
+                    let Some((_, text)) = next else {
+                        break;
+                    };
+                    println!("[LOCAL SPEECH] Reading ink label");
+                    let speaker = speaker_device.as_deref();
+                    tokio::select! {
+                        biased;
+                        changed = rx.changed() => {
+                            // A newer label arrived (or channel closed): preempt current speech immediately.
+                            stop_speaking();
+                            if changed.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        outcome = timeout(Duration::from_secs(30), speak(&text, speaker)) => {
+                            match outcome {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => eprintln!("[LOCAL SPEECH] {e:#}"),
+                                Err(_) => {
+                                    stop_speaking();
+                                    eprintln!("[LOCAL SPEECH] Playback timeout");
+                                }
+                            }
+                            break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
         Self {
             labels: Labels::default(),
-            queue,
+            latest,
+            seq: 0,
             job,
         }
     }
 
     pub fn add(&mut self, text: &str) {
         if self.labels.accept(text, Instant::now()) {
-            let _ = self.queue.send(text.chars().take(1000).collect());
+            self.seq = self.seq.wrapping_add(1);
+            let clipped: String = text.chars().take(1000).collect();
+            let _ = self.latest.send(Some((self.seq, clipped)));
         }
     }
 }
@@ -193,6 +217,7 @@ impl Readback {
 impl Drop for Readback {
     fn drop(&mut self) {
         self.job.abort();
+        stop_speaking();
     }
 }
 
@@ -217,21 +242,16 @@ mod tests {
         assert_eq!(accepted, ["Farewell", "Farewell", "Done"]);
     }
 
-    #[test]
-    fn windows_sapi_script_sets_utf8_stdin_encoding_first() {
-        assert!(WINDOWS_SPEAK_SCRIPT.starts_with(
-            "[Console]::InputEncoding = [System.Text.Encoding]::UTF8;"
-        ));
-        assert!(WINDOWS_SPEAK_SCRIPT.contains("System.Speech.Synthesis.SpeechSynthesizer"));
-        assert!(WINDOWS_SPEAK_SCRIPT.contains("$s.Rate = 1;"));
-        assert!(WINDOWS_SPEAK_SCRIPT.contains("zh-CN"));
-        assert!(WINDOWS_SPEAK_SCRIPT.contains("Huihui"));
-        assert!(WINDOWS_SPEAK_SCRIPT.contains("Yaoyao"));
-        assert!(WINDOWS_SPEAK_SCRIPT.contains("Kangkang"));
-    }
-
     #[tokio::test]
     async fn preview_speak_empty_text_is_noop() {
         preview_speak("   ").await.unwrap();
+        preview_speak_on("  ", Some("Default Speaker")).await.unwrap();
+        assert!(!is_speaking());
+    }
+
+    #[test]
+    fn stop_speaking_leaves_speaking_flag_false() {
+        stop_speaking();
+        assert!(!is_speaking());
     }
 }

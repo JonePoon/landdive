@@ -1,0 +1,64 @@
+{
+  "host": "0.0.0.0",
+  "port": 8787,
+  "usage_log_path": "cloud-gateway/usage.jsonl",
+  "request_timeout_sec": 120,
+  "upstreams": {
+    "vision_primary": {
+      "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "api_key": "YOUR_DASHSCOPE_API_KEY",
+      "model": "qwen-vl-max",
+      "input_price_per_1m_usd": 2.0,
+      "output_price_per_1m_usd": 6.0
+    },
+    "text_fast": {
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "YOUR_DEEPSEEK_API_KEY",
+      "model": "deepseek-chat",
+      "input_price_per_1m_usd": 0.27,
+      "output_price_per_1m_usd": 1.1
+    },
+    "pro_primary": {
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "YOUR_OPENAI_API_KEY",
+      "model": "gpt-4o",
+      "input_price_per_1m_usd": 2.5,
+      "output_price_per_1m_usd": 10.0
+    },
+    "fallback": {
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key": "YOUR_OPENROUTER_API_KEY",
+      "model": "openai/gpt-4o-mini",
+      "input_price_per_1m_usd": 0.15,
+      "output_price_per_1m_usd": 0.6
+    }
+  },
+  "routing": {
+    "auto_vision_upstream": "vision_primary",
+    "auto_text_upstream": "text_fast",
+    "fallback_upstream": "fallback",
+    "default_upstream": "pro_primary",
+    "aliases": {
+      "landdive-fast": "text_fast",
+      "landdive-pro": "pro_primary",
+      "qwen-vl-max": "vision_primary",
+      "gpt-4o": "pro_primary"
+    }
+  },
+  "users": [
+    {
+      "id": "demo-pro",
+      "token": "ld_live_demo_pro_token",
+      "tier": "pro",
+      "monthly_budget_usd": 20.0,
+      "rpm_limit": 60
+    },
+    {
+      "id": "demo-free",
+      "token": "ld_live_demo_free_token",
+      "tier": "free",
+      "monthly_budget_usd": 1.0,
+      "rpm_limit": 10
+    }
+  ]
+}

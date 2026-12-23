@@ -11,7 +11,7 @@ use tokio::{
 use super::{Packet, PlannerStatus, Session, SessionEvent, marker_text};
 use crate::{
     config::{PLANNER_INTERVAL, PlannerConfig, ReviewChange},
-    options::{Options, Transport},
+    options::Options,
     protocol,
 };
 
@@ -452,7 +452,7 @@ impl Session<'_> {
     fn planner_log(&self, message: &str) {
         let message = format!("[PLANNER] {}", marker_text(message));
         self.notify(SessionEvent::Log(message.clone()));
-        if self.opts.transport() == Transport::Chrome {
+        if self.opts.ui {
             let _ = self
                 .outgoing
                 .try_send(Packet::Json(json!({"kind":"log","message":message})));
@@ -503,7 +503,7 @@ impl Session<'_> {
             }
         };
         self.notify(SessionEvent::Planner(status.clone()));
-        if self.opts.transport() == Transport::Chrome {
+        if self.opts.ui {
             self.send(json!({"kind":"planner","status":status})).await?;
         } else {
             super::log(self.trace, &format!("[PLANNER] {}", status.text));
@@ -545,7 +545,7 @@ impl Session<'_> {
         };
         self.planner_log(&summary);
         self.notify(SessionEvent::PlannerReview(change));
-        if self.opts.transport() == Transport::Chrome {
+        if self.opts.ui {
             self.send(json!({"kind":"planner_setting","change":change}))
                 .await?;
         }

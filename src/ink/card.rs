@@ -22,9 +22,61 @@ pub(super) struct Card {
     placement: Transform,
     above: Vec<Rect>,
     erasers: Vec<Eraser>,
+    is_reply: bool,
 }
 
 impl Card {
+    fn new(anchor: Point, size: f32, padding: f32, color: Color) -> Self {
+        Self {
+            anchor,
+            last_input_y: anchor.1,
+            size,
+            pad_y: (size * padding).round(),
+            color,
+            lines: vec![],
+            reveal: vec![],
+            width: 0.0,
+            placement: Transform::identity(),
+            above: Vec::new(),
+            erasers: Vec::new(),
+            is_reply: true,
+        }
+    }
+
+    pub(super) fn is_reply(&self) -> bool {
+        self.is_reply
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn diagram_label(
+        text: &str,
+        color: Color,
+        area: Rect,
+        scale: f32,
+    ) -> Result<Option<Self>> {
+        // Shape at the same readable desktop size as X11 callouts, then place
+        // the whole card (including shadow) in the box in video coordinates.
+        let mut card = Self::new((0., 0.), 17., 0.5, color);
+        card.is_reply = false;
+        let width = (area.width() / scale).min(480.) as i32;
+        let height = (area.height() / scale) as i32;
+        card.shape(text.trim(), width, height, false)?;
+        // Leave prose and anything that would shrink below 12 desktop
+        // pixels to the floating reply window.
+        if card.lines.len() > 2 || card.size * card.placement.sx < 12. {
+            return Ok(None);
+        }
+        let scale = scale * card.placement.sx;
+        let w = card.total_width() * scale;
+        let h = (card.height(card.lines.len()) + shadow_depth(card.size)) * scale;
+        card.placement = Transform::from_translate(
+            area.left() + (area.width() - w) / 2.,
+            area.top() + (area.height() - h) / 2.,
+        )
+        .pre_scale(scale, scale);
+        Ok(Some(card))
+    }
+
     fn pad_x(&self) -> f32 {
         (self.size * 0.76).round()
     }
@@ -405,19 +457,7 @@ impl Ink {
         let size = (size as f32)
             .min(self.width.min(self.height) as f32 / 2.0)
             .max(1.0);
-        let mut new = Card {
-            anchor,
-            last_input_y: anchor.1,
-            size,
-            pad_y: (size * padding).round(),
-            color,
-            lines: vec![],
-            reveal: vec![],
-            width: 0.0,
-            placement: Transform::identity(),
-            above: Vec::new(),
-            erasers: Vec::new(),
-        };
+        let mut new = Card::new(anchor, size, padding, color);
         new.shape(text, self.width, self.height, now.is_some())?;
         if self.can_stack
             && let Some(InkItem::Card(card)) = self.items.last_mut()

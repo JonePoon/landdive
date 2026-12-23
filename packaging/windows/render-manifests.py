@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render Scoop and WinGet manifests pinned to a Freefall Windows release."""
+"""Render Scoop and WinGet manifests pinned to a Landdive Windows release."""
 
 from __future__ import annotations
 
@@ -10,9 +10,10 @@ import re
 import sys
 from pathlib import Path
 
-REPO_URL = "https://github.com/colonelpanic8/freefall"
-PACKAGE_ID = "colonelpanic8.Freefall"
-INNO_PRODUCT_CODE = "{8F6C8B3E-4A92-4D5A-9B3C-7E6F4E8A31D2}_is1"
+REPO_URL = "https://github.com/JonePoon/landdive"
+PACKAGE_ID = "JonePoon.Landdive"
+PUBLISHER = "Landdive"
+INNO_PRODUCT_CODE = "{B95218DE-FC31-492F-9FEE-72120A4F50EB}_is1"
 WINGET_SCHEMA_VERSION = "1.10.0"
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -24,12 +25,12 @@ def validate_sha256(value: str, label: str) -> str:
 
 
 def render_scoop_manifest(tag: str, version: str, zip_sha256: str) -> str:
-    zip_url = f"{REPO_URL}/releases/download/{tag}/freefall-{tag}-windows-x86_64.zip"
+    zip_url = f"{REPO_URL}/releases/download/{tag}/Landdive-{tag}-windows-x86_64.zip"
     manifest = {
         "version": version,
         "description": (
-            "Unofficial native WebRTC desktop client and click-through ink overlay "
-            "for OpenAI Skydive"
+            "Landdive (LDive) - Windows-native multi-LLM visual desktop agent "
+            "and click-through ink overlay"
         ),
         "homepage": REPO_URL,
         "license": "MIT",
@@ -39,15 +40,15 @@ def render_scoop_manifest(tag: str, version: str, zip_sha256: str) -> str:
                 "hash": zip_sha256.lower(),
             }
         },
-        "bin": "freefall.exe",
-        "shortcuts": [["freefall.exe", "Freefall"]],
+        "bin": "landdive.exe",
+        "shortcuts": [["landdive.exe", "Landdive"]],
         "checkver": "github",
         "autoupdate": {
             "architecture": {
                 "64bit": {
                     "url": (
                         f"{REPO_URL}/releases/download/v$version/"
-                        "freefall-v$version-windows-x86_64.zip"
+                        "Landdive-v$version-windows-x86_64.zip"
                     )
                 }
             },
@@ -65,7 +66,7 @@ def render_winget_manifests(
     installer_sha256: str,
     release_date: str,
 ) -> dict[str, str]:
-    installer_url = f"{REPO_URL}/releases/download/{tag}/Freefall-{version}-x86_64-setup.exe"
+    installer_url = f"{REPO_URL}/releases/download/{tag}/Landdive-{version}-x86_64-setup.exe"
     sha_upper = installer_sha256.upper()
 
     version_yaml = (
@@ -86,11 +87,11 @@ def render_winget_manifests(
         f"InstallerType: inno\n"
         f"UpgradeBehavior: install\n"
         f"Commands:\n"
-        f"  - freefall\n"
+        f"  - landdive\n"
         f"ReleaseDate: {release_date}\n"
         f"AppsAndFeaturesEntries:\n"
-        f"  - DisplayName: Freefall\n"
-        f"    Publisher: Ivan Malison\n"
+        f"  - DisplayName: Landdive\n"
+        f"    Publisher: {PUBLISHER}\n"
         f"    DisplayVersion: {version}\n"
         f"    ProductCode: '{INNO_PRODUCT_CODE}'\n"
         f"Installers:\n"
@@ -116,25 +117,27 @@ def render_winget_manifests(
         f"PackageIdentifier: {PACKAGE_ID}\n"
         f"PackageVersion: {version}\n"
         f"PackageLocale: en-US\n"
-        f"Publisher: Ivan Malison\n"
+        f"Publisher: {PUBLISHER}\n"
         f"PublisherUrl: {REPO_URL}\n"
         f"PublisherSupportUrl: {REPO_URL}/issues\n"
-        f"PackageName: Freefall\n"
+        f"PackageName: Landdive\n"
         f"PackageUrl: {REPO_URL}\n"
         f"License: MIT\n"
         f"LicenseUrl: {REPO_URL}/blob/main/LICENSE\n"
-        f"ShortDescription: Unofficial native WebRTC desktop client and click-through ink overlay for OpenAI Skydive\n"
+        f"ShortDescription: Windows-native multi-LLM visual desktop agent and click-through ink overlay\n"
         f"Description: |-\n"
-        f"  Freefall is a native Rust client that connects a Windows desktop directly to\n"
-        f"  OpenAI Skydive's WebRTC wire protocol. It streams H.264 video and Opus audio,\n"
-        f"  renders transparent click-through ink annotations on screen without stealing\n"
-        f"  focus, and executes keyboard and pointer actions.\n"
+        f"  Landdive (LDive) is a single-binary native Rust desktop agent for Windows 10/11.\n"
+        f"  It connects to OpenAI-compatible, Anthropic Claude, Google Gemini, Gemini Live,\n"
+        f"  and local Ollama/LM Studio vision models, combines Win32 UI Automation element\n"
+        f"  grounding with a transparent click-through ink annotation overlay, protects API\n"
+        f"  keys with Windows DPAPI encryption, and enforces Drive/Guide/Dry-run safety modes.\n"
         f"Tags:\n"
-        f"  - skydive\n"
-        f"  - webrtc\n"
+        f"  - ai\n"
+        f"  - desktop-agent\n"
+        f"  - computer-use\n"
+        f"  - multi-llm\n"
         f"  - overlay\n"
-        f"  - assistant\n"
-        f"  - voice\n"
+        f"  - windows\n"
         f"ReleaseNotesUrl: {REPO_URL}/releases/tag/{tag}\n"
         f"ManifestType: defaultLocale\n"
         f"ManifestVersion: {WINGET_SCHEMA_VERSION}\n"
@@ -149,15 +152,17 @@ def render_winget_manifests(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Render Scoop and WinGet manifests for a Freefall release."
+        description="Render Scoop and WinGet manifests for a Landdive Windows release."
     )
-    parser.add_argument("--tag", required=True, help="Release tag (e.g. v0.3.1)")
-    parser.add_argument("--zip-sha256", required=True, help="SHA-256 of the Windows zip archive")
+    parser.add_argument("--tag", required=True, help="Release tag (e.g. v0.14.0)")
+    parser.add_argument(
+        "--zip-sha256", required=True, help="SHA-256 of the portable Windows zip archive"
+    )
     parser.add_argument(
         "--installer-sha256", required=True, help="SHA-256 of the Windows Inno Setup installer"
     )
     parser.add_argument(
-        "--scoop-out", required=True, type=Path, help="Output path for freefall.json"
+        "--scoop-out", required=True, type=Path, help="Output path for landdive.json"
     )
     parser.add_argument(
         "--winget-dir", required=True, type=Path, help="Output directory for WinGet manifest YAMLs"
