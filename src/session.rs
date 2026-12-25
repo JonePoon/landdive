@@ -14,6 +14,7 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     time::{sleep, timeout},
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     backend::{Backend, Capture},
@@ -22,6 +23,7 @@ use crate::{
     frame::{FrameEncoding, VideoFrame},
     ice::{IceState, IceTracker},
     ink::{self, Tone},
+    llm::{config::ActionSpeed, safety::is_acting_command},
     options::{Options, Transport},
     protocol::{self, Screen, Trace},
     readback::Readback,
@@ -30,6 +32,8 @@ use crate::{
 
 mod planner;
 use planner::Planner;
+pub mod run_control;
+use run_control::AgentRunControl;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -299,6 +303,14 @@ pub enum ControlCommand {
     ClearOverlay,
     /// Mute or unmute a session that started with the microphone.
     Mic(bool),
+    /// Non-destructively pause agent execution without disconnecting the session.
+    Pause,
+    /// Resume a paused agent session.
+    Resume,
+    /// Adjust mouse/keyboard action speed independently of model inference speed.
+    SetActionSpeed(ActionSpeed),
+    /// Non-destructively stop the current goal while keeping the session connected.
+    StopGoal,
     Disconnect,
 }
 
@@ -482,6 +494,17 @@ pub struct Session<'a> {
     disconnected: AtomicBool,
     observer: Option<mpsc::UnboundedSender<SessionEvent>>,
     planner: Option<Box<Planner>>,
+    run_control: Arc<AgentRunControl>,
+}
+
+impl<'a> Session<'a> {
+    pub fn set_run_control(&mut self, rc: Arc<AgentRunControl>) {
+        self.run_control = rc;
+    }
+
+    pub fn run_control(&self) -> Arc<AgentRunControl> {
+        self.run_control.clone()
+    }
 }
 
 pub fn pair<'a>(
@@ -518,6 +541,12 @@ fn pair_inner<'a>(
             .saturating_mul(2)
             .max(Duration::from_secs(2)),
     });
+    let llm_cfg = opts.llm_config();
+    let run_control = Arc::new(AgentRunControl::new(
+        llm_cfg.physical_input_priority,
+        llm_cfg.action_speed,
+        CancellationToken::new(),
+    ));
     let session = Session {
         opts,
         last_activity: Mutex::new(Some(tokio::time::Instant::now())),
@@ -537,6 +566,7 @@ fn pair_inner<'a>(
             .then(|| Planner::new(opts))
             .flatten()
             .map(Box::new),
+        run_control,
     };
     (
         session,
@@ -1153,6 +1183,7 @@ impl Session<'_> {
         let mut executed = HashSet::new();
         let mut streaming = HashMap::new();
         let mut steered = false;
+        let mut executed_actions = 0usize;
         loop {
             let command = if let Some(planner) = &self.planner {
                 tokio::select! {
@@ -1208,7 +1239,7 @@ impl Session<'_> {
                     let updates = event["updates"]
                         .as_array()
                         .context("Missing command updates")?;
-                    for (idx, update) in updates.iter().enumerate() {
+                    'batch: for (idx, update) in updates.iter().enumerate() {
                         if update["op"] != "ready" {
                             // A streamed command can span a change of directive.
                             // Deltas may omit the command type, including for waits.
@@ -1240,6 +1271,49 @@ impl Session<'_> {
                             .is_some_and(|(start, _)| start != directive);
                         let cmd = &update["command"];
                         let kind = cmd["type"].as_str().unwrap_or_default();
+                        let is_acting = is_acting_command(cmd);
+                        let always_allowed = matches!(
+                            kind,
+                            "computer.release"
+                                | "computer.hangup"
+                                | "computer.stop"
+                                | "computer.confirm.cancel"
+                        );
+                        // Unified execution gate (shared by multi-LLM and Gemini Live batches):
+                        // pause and physical-user priority apply to acting commands, while release /
+                        // stop / cancel-control commands always pass so held buttons can be freed.
+                        if !always_allowed {
+                            let was_blocked = self.run_control.is_blocked(is_acting);
+                            if was_blocked {
+                                // Never keep mouse buttons held down while yielding to the user.
+                                backend.release_inputs().await?;
+                            }
+                            if !self.run_control.wait_ready(is_acting).await {
+                                backend.release_inputs().await?;
+                                backend.discard_pending_gesture();
+                                self.notify(SessionEvent::Log("会话已取消，停止剩余动作".into()));
+                                break 'batch;
+                            }
+                            if was_blocked {
+                                self.notify(SessionEvent::Status {
+                                    text: "已恢复执行（继续或用户操作结束）".into(),
+                                    tone: Tone::Info,
+                                });
+                            }
+                            if is_acting && executed_actions > 0 {
+                                // Read runtime-mutable speed from shared run_control, not static llm_cfg.
+                                let delay_ms =
+                                    self.run_control.action_speed().effective_action_delay_ms();
+                                if !self.run_control.sleep_pacing(delay_ms).await {
+                                    backend.release_inputs().await?;
+                                    backend.discard_pending_gesture();
+                                    self.notify(SessionEvent::Log(
+                                        "会话已取消，停止剩余动作".into(),
+                                    ));
+                                    break 'batch;
+                                }
+                            }
+                        }
                         let working = self.opts.idle_timeout.is_some()
                             && !matches!(kind, "computer.wait" | "computer.sleep");
                         if working {
@@ -1257,13 +1331,6 @@ impl Session<'_> {
                             backend.discard_pending_gesture();
                         }
                         let action = backend.action_request(cmd);
-                        let always_allowed = matches!(
-                            kind,
-                            "computer.release"
-                                | "computer.hangup"
-                                | "computer.stop"
-                                | "computer.confirm.cancel"
-                        );
                         let held = self
                             .planner
                             .as_ref()
@@ -1310,6 +1377,9 @@ impl Session<'_> {
                         };
                         if working {
                             self.set_working(false);
+                        }
+                        if is_acting {
+                            executed_actions = executed_actions.saturating_add(1);
                         }
                         results.push(protocol::result(id, self.start, result.is_ok()));
                         let reply_text = if reply {
@@ -1545,6 +1615,44 @@ impl Session<'_> {
             match command {
                 ControlCommand::BarInput => {}
                 ControlCommand::Disconnect => break,
+                ControlCommand::Pause => {
+                    self.run_control.pause();
+                    self.notify(SessionEvent::Status {
+                        text: "已暂停，说“继续”或点击继续恢复".into(),
+                        tone: Tone::Warning,
+                    });
+                }
+                ControlCommand::Resume => {
+                    self.run_control.resume();
+                    self.notify(SessionEvent::Status {
+                        text: "已继续".into(),
+                        tone: Tone::Info,
+                    });
+                }
+                ControlCommand::SetActionSpeed(speed) => {
+                    self.run_control.set_action_speed(speed);
+                    self.notify(SessionEvent::Status {
+                        text: format!(
+                            "动作速度已设为 {}",
+                            match speed {
+                                ActionSpeed::Deliberate => "Deliberate (300ms)",
+                                ActionSpeed::Balanced => "Balanced (60ms)",
+                                ActionSpeed::Fast => "Fast (0ms)",
+                            }
+                        ),
+                        tone: Tone::Info,
+                    });
+                }
+                ControlCommand::StopGoal => {
+                    if !*ready.borrow() && ready.wait_for(|r| *r).await.is_err() {
+                        break;
+                    }
+                    // Bypass `submit_text` so a legacy planner cannot reinterpret "stop" as a plan
+                    // revision. Emitting protocol `input.text.append` directly routes through the
+                    // existing text path into AgentDriver's steer_pump (`UserStopped`) and releases
+                    // inputs without disconnecting the session.
+                    self.event(protocol::text_event("stop")).await?;
+                }
                 ControlCommand::Mic(enabled) => {
                     self.send(json!({"kind":"mic","enabled":enabled})).await?;
                 }
@@ -4236,6 +4344,110 @@ mod tests {
             }
         }
         assert_eq!(replies, vec!["Settings is open"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn control_commands_pause_resume_speed_and_stop_goal() -> Result<()> {
+        let opts = Options::parse_from(["freefall"]);
+        let trace = Trace::default();
+        let backend = Backend::open(&opts).await?;
+        let (session, _, mut peer) = pair_for_custom_llm(&opts, &trace, &backend.capture);
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let session = session.with_observer(obs_tx);
+        let rc = session.run_control();
+        session.ready.send(true)?;
+        let screen = Screen {
+            width: 1280,
+            height: 720,
+            ink: true,
+        };
+
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(ControlCommand::Pause).await?;
+        drop(tx);
+        session.control(rx, None, screen).await?;
+        assert!(rc.is_paused());
+        assert!(matches!(
+            obs_rx.try_recv(),
+            Ok(SessionEvent::Status { text, .. }) if text.contains("已暂停")
+        ));
+
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(ControlCommand::SetActionSpeed(ActionSpeed::Fast))
+            .await?;
+        tx.send(ControlCommand::SetActionSpeed(ActionSpeed::Deliberate))
+            .await?;
+        drop(tx);
+        session.control(rx, None, screen).await?;
+        assert_eq!(rc.action_speed(), ActionSpeed::Deliberate);
+        assert_eq!(rc.action_speed().effective_action_delay_ms(), 300);
+
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(ControlCommand::Resume).await?;
+        drop(tx);
+        session.control(rx, None, screen).await?;
+        assert!(!rc.is_paused());
+        let mut saw_resumed = false;
+        while let Ok(ev) = obs_rx.try_recv() {
+            if let SessionEvent::Status { text, .. } = ev
+                && text.contains("已继续")
+            {
+                saw_resumed = true;
+            }
+        }
+        assert!(saw_resumed);
+
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(ControlCommand::StopGoal).await?;
+        drop(tx);
+        session.control(rx, None, screen).await?;
+        let packet = tokio::time::timeout(Duration::from_millis(500), peer.outgoing.recv())
+            .await?
+            .context("expected stop text packet")?;
+        let Packet::Json(msg) = packet else {
+            panic!("expected JSON packet for stop goal");
+        };
+        assert_eq!(msg["kind"], "dc_send");
+        assert_eq!(msg["event"]["type"], "input.text.append");
+        assert_eq!(msg["event"]["text"], "stop");
+        assert!(!session.disconnected.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_commands_pause_gate_unblocks_on_cancel_without_executing() -> Result<()> {
+        let opts = Options::parse_from(["freefall"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (mut session, _, _peer) = pair_for_custom_llm(&opts, &trace, &backend.capture);
+        let cancel = CancellationToken::new();
+        let rc = Arc::new(AgentRunControl::new(
+            true,
+            ActionSpeed::Fast,
+            cancel.clone(),
+        ));
+        session.set_run_control(rc.clone());
+        rc.pause();
+
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(Command::RemoteBatch {
+            directive: None,
+            seq: 1,
+            ingress: Some(0),
+            event: json!({"type":"computer.commands","updates":[
+                {"op":"ready","command_id":"blocked-click","command":{"type":"computer.click","x":10,"y":10}}
+            ]}),
+        })
+        .await?;
+        drop(tx);
+
+        let mut commands = std::pin::pin!(session.commands(&mut backend, rx, false));
+        assert!(futures_util::poll!(&mut commands).is_pending());
+
+        cancel.cancel();
+        // Must finish promptly after cancellation instead of blocking in pause/yield state.
+        let _ = tokio::time::timeout(Duration::from_secs(1), &mut commands).await?;
         Ok(())
     }
 }

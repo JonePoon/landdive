@@ -36,34 +36,11 @@ impl LlmProviderKind {
     pub fn parse_loose(raw: &str) -> Option<Self> {
         let key = raw.trim().to_ascii_lowercase();
         match key.as_str() {
-            "openai-compatible"
-            | "openai_compatible"
-            | "openai"
-            | "oai"
-            | "compatible"
-            | "landdive-cloud"
-            | "landdive"
-            | "cloud"
-            | "ldive-cloud"
-            | "deepseek"
-            | "qwen"
-            | "dashscope"
-            | "doubao"
-            | "ark"
-            | "volces"
-            | "volcengine"
-            | "kimi"
-            | "moonshot"
-            | "glm"
-            | "zhipu"
-            | "siliconflow"
-            | "openrouter"
-            | "ollama"
-            | "lmstudio"
-            | "lm-studio"
-            | "vllm"
-            | "local"
-            | "custom" => Some(Self::OpenAiCompatible),
+            "openai-compatible" | "openai_compatible" | "openai" | "oai" | "compatible"
+            | "landdive-cloud" | "landdive" | "cloud" | "ldive-cloud" | "deepseek" | "qwen"
+            | "dashscope" | "doubao" | "ark" | "volces" | "volcengine" | "kimi" | "moonshot"
+            | "glm" | "zhipu" | "siliconflow" | "openrouter" | "ollama" | "lmstudio"
+            | "lm-studio" | "vllm" | "local" | "custom" => Some(Self::OpenAiCompatible),
             "anthropic" | "claude" => Some(Self::Anthropic),
             "gemini" | "google" | "google-gemini" | "google_gemini" => Some(Self::Gemini),
             "gemini-live" | "gemini_live" | "live" | "gemini-stream" | "screen-stream" => {
@@ -106,24 +83,10 @@ impl SttBackendKind {
     pub fn parse_loose(raw: &str) -> Option<Self> {
         let key = raw.trim().to_ascii_lowercase();
         match key.as_str() {
-            "windows-native"
-            | "windows_native"
-            | "windows"
-            | "native"
-            | "win"
-            | "sapi"
-            | "system-speech"
-            | "offline" => Some(Self::WindowsNative),
-            "openai-compatible"
-            | "open-ai-compatible"
-            | "openai_compatible"
-            | "openai"
-            | "whisper"
-            | "whisper-local"
-            | "whisper.cpp"
-            | "siliconflow"
-            | "groq"
-            | "http"
+            "windows-native" | "windows_native" | "windows" | "native" | "win" | "sapi"
+            | "system-speech" | "offline" => Some(Self::WindowsNative),
+            "openai-compatible" | "open-ai-compatible" | "openai_compatible" | "openai"
+            | "whisper" | "whisper-local" | "whisper.cpp" | "siliconflow" | "groq" | "http"
             | "api" => Some(Self::OpenAiCompatible),
             _ => None,
         }
@@ -487,10 +450,7 @@ fn validate_endpoint_url(url: &str, field: &str, allow_ws: bool) -> Result<()> {
 fn validate_env_name(name: &str, field: &str) -> Result<()> {
     let trimmed = name.trim();
     ensure!(
-        trimmed.len() <= 128
-            && !trimmed
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace()),
+        trimmed.len() <= 128 && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace()),
         "{field} must be a valid environment variable name without whitespace"
     );
     Ok(())
@@ -633,6 +593,8 @@ impl GrounderConfig {
             max_budget_usd: None,
             reasoning_effort: String::new(),
             service_tier: String::new(),
+            action_speed: ActionSpeed::default(),
+            physical_input_priority: true,
         }
     }
 
@@ -659,6 +621,31 @@ impl GrounderConfig {
         }
         Ok(())
     }
+}
+
+/// Decoupled action pacing speed (independent of model inference speed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionSpeed {
+    Deliberate,
+    #[default]
+    Balanced,
+    Fast,
+}
+
+impl ActionSpeed {
+    /// Minimum inter-action delay in milliseconds for mouse/keyboard execution.
+    pub fn effective_action_delay_ms(self) -> u64 {
+        match self {
+            Self::Deliberate => 300,
+            Self::Balanced => 60,
+            Self::Fast => 0,
+        }
+    }
+}
+
+fn default_physical_input_priority() -> bool {
+    true
 }
 
 /// Allowed reasoning-effort values for multi-LLM visual requests (empty string uses model default).
@@ -706,6 +693,12 @@ pub struct LlmConfig {
     /// Optional service tier (`""` / `"default"` = unset; `"fast"` -> OpenAI `"priority"`; `"flex"`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub service_tier: String,
+    /// Decoupled mouse/keyboard action speed (does not affect model inference speed).
+    #[serde(default)]
+    pub action_speed: ActionSpeed,
+    /// Yield agent mouse/keyboard execution whenever physical user input is detected.
+    #[serde(default = "default_physical_input_priority")]
+    pub physical_input_priority: bool,
 }
 
 impl fmt::Debug for LlmConfig {
@@ -734,6 +727,8 @@ impl fmt::Debug for LlmConfig {
             .field("max_budget_usd", &self.max_budget_usd)
             .field("reasoning_effort", &self.reasoning_effort)
             .field("service_tier", &self.service_tier)
+            .field("action_speed", &self.action_speed)
+            .field("physical_input_priority", &self.physical_input_priority)
             .finish()
     }
 }
@@ -765,6 +760,8 @@ impl Default for LlmConfig {
             max_budget_usd: None,
             reasoning_effort: String::new(),
             service_tier: String::new(),
+            action_speed: ActionSpeed::default(),
+            physical_input_priority: true,
         }
     }
 }
@@ -796,6 +793,11 @@ impl LlmConfig {
         } else {
             self.step_delay_ms
         }
+    }
+
+    /// Effective inter-action pacing delay in milliseconds (decoupled from model speed).
+    pub fn effective_action_pacing_ms(&self) -> u64 {
+        self.action_speed.effective_action_delay_ms()
     }
 
     /// Effective reasoning effort for LLM requests (`None` when unset/blank so model default applies).
@@ -871,9 +873,7 @@ impl LlmConfig {
             return "config".to_owned();
         }
         let env_name = self.api_key_env.trim();
-        if !env_name.is_empty()
-            && lookup(env_name).is_some_and(|v| !v.trim().is_empty())
-        {
+        if !env_name.is_empty() && lookup(env_name).is_some_and(|v| !v.trim().is_empty()) {
             return format!("env:{env_name}");
         }
         if !self.requires_api_key() {
@@ -952,8 +952,9 @@ impl LlmConfig {
         let cur_env = self.api_key_env.trim();
 
         let url_matches_old_default = cur_url.is_empty()
-            || old_preset
-                .is_some_and(|p| !p.base_url.is_empty() && p.base_url.eq_ignore_ascii_case(cur_url))
+            || old_preset.is_some_and(|p| {
+                !p.base_url.is_empty() && p.base_url.eq_ignore_ascii_case(cur_url)
+            })
             || PROVIDER_PRESETS.iter().any(|p| {
                 p.kind == old_kind
                     && !p.base_url.is_empty()
@@ -990,7 +991,8 @@ impl LlmConfig {
         };
         if let Some(preset) = find_preset(default_preset) {
             let switched = old_kind != kind;
-            let reset_url = was_skydive || cur_url.is_empty() || (switched && url_matches_old_default);
+            let reset_url =
+                was_skydive || cur_url.is_empty() || (switched && url_matches_old_default);
             let reset_model =
                 was_skydive || cur_model.is_empty() || (switched && model_matches_old_default);
             let reset_env =
@@ -1387,14 +1389,11 @@ fn redact_token_prefix(input: &str, prefix: &str, min_suffix_len: usize) -> Stri
     let mut i = 0;
 
     while i < bytes.len() {
-        if i + plen <= bytes.len()
-            && &bytes[i..i + plen] == pbytes
-            && is_boundary_before(bytes, i)
+        if i + plen <= bytes.len() && &bytes[i..i + plen] == pbytes && is_boundary_before(bytes, i)
         {
             let mut end = i + plen;
             while end < bytes.len()
-                && (bytes[end].is_ascii_alphanumeric()
-                    || matches!(bytes[end], b'-' | b'_' | b'.'))
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_' | b'.'))
             {
                 end += 1;
             }
@@ -1638,7 +1637,8 @@ mod tests {
 
         // Env var resolution
         let fake_env_key = concat!("sk-", "env123456");
-        let source = cfg.api_key_source_with(|k| (k == "OPENAI_API_KEY").then(|| fake_env_key.into()));
+        let source =
+            cfg.api_key_source_with(|k| (k == "OPENAI_API_KEY").then(|| fake_env_key.into()));
         assert_eq!(source, "env:OPENAI_API_KEY");
         assert!(!source.contains("env123456"));
         assert!(cfg.is_ready_with(|k| (k == "OPENAI_API_KEY").then(|| fake_env_key.into())));
@@ -1650,7 +1650,8 @@ mod tests {
         assert_eq!(src2, "config");
         assert!(!src2.contains("direct-key"));
         assert_eq!(
-            cfg.resolve_api_key_with(|_| Some(fake_env_key.into())).as_deref(),
+            cfg.resolve_api_key_with(|_| Some(fake_env_key.into()))
+                .as_deref(),
             Some(fake_direct_key)
         );
 
@@ -1972,5 +1973,59 @@ mod tests {
         let dbg = format!("{tuned:?}");
         assert!(dbg.contains("reasoning_effort: \"xhigh\""));
         assert!(dbg.contains("service_tier: \"fast\""));
+    }
+
+    #[test]
+    fn action_speed_defaults_pacing_and_serde_formats() {
+        assert_eq!(ActionSpeed::default(), ActionSpeed::Balanced);
+        assert_eq!(ActionSpeed::Deliberate.effective_action_delay_ms(), 300);
+        assert_eq!(ActionSpeed::Balanced.effective_action_delay_ms(), 60);
+        assert_eq!(ActionSpeed::Fast.effective_action_delay_ms(), 0);
+
+        for (speed, wire) in [
+            (ActionSpeed::Deliberate, "deliberate"),
+            (ActionSpeed::Balanced, "balanced"),
+            (ActionSpeed::Fast, "fast"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&speed).unwrap(),
+                format!("\"{wire}\"")
+            );
+            let decoded: ActionSpeed = serde_json::from_str(&format!("\"{wire}\"")).unwrap();
+            assert_eq!(decoded, speed);
+        }
+
+        let default_cfg = LlmConfig::default();
+        assert_eq!(default_cfg.action_speed, ActionSpeed::Balanced);
+        assert!(default_cfg.physical_input_priority);
+        assert_eq!(default_cfg.effective_action_pacing_ms(), 60);
+
+        // Legacy config without either field must pick up the defaults in both TOML and JSON.
+        let legacy_toml: LlmConfig = toml::from_str("provider = \"open-ai-compatible\"\n").unwrap();
+        assert_eq!(legacy_toml.action_speed, ActionSpeed::Balanced);
+        assert!(legacy_toml.physical_input_priority);
+
+        let legacy_json: LlmConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_json.action_speed, ActionSpeed::Balanced);
+        assert!(legacy_json.physical_input_priority);
+
+        let custom_toml: LlmConfig = toml::from_str(
+            "provider = \"open-ai-compatible\"\naction_speed = \"deliberate\"\nphysical_input_priority = false\n",
+        )
+        .unwrap();
+        assert_eq!(custom_toml.action_speed, ActionSpeed::Deliberate);
+        assert!(!custom_toml.physical_input_priority);
+        assert_eq!(custom_toml.effective_action_pacing_ms(), 300);
+
+        // Decoupled from model inference settings (service_tier / step_delay_ms unchanged semantics).
+        let fast_actions = LlmConfig {
+            action_speed: ActionSpeed::Fast,
+            service_tier: "fast".to_owned(),
+            step_delay_ms: 250,
+            ..LlmConfig::default()
+        };
+        assert_eq!(fast_actions.effective_action_pacing_ms(), 0);
+        assert_eq!(fast_actions.effective_step_delay_ms(), 250);
+        assert!(fast_actions.request_service_tier().is_some());
     }
 }
