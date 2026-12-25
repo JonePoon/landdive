@@ -43,8 +43,8 @@ use crate::{
     llm::{
         AgentMode, LlmConfig, LlmProviderKind, PROVIDER_PRESETS, SttConfig,
         config::{
-            GrounderConfig, LLM_REASONING_EFFORTS, LLM_SERVICE_TIERS, STT_PRESETS, SttBackendKind,
-            find_preset, find_stt_preset, redact_secret,
+            ActionSpeed, GrounderConfig, LLM_REASONING_EFFORTS, LLM_SERVICE_TIERS, STT_PRESETS,
+            SttBackendKind, find_preset, find_stt_preset, redact_secret,
         },
     },
     options::{BarTheme, IosView, Mode, Monitors, Options, PortalInputMode, Transport, WakeConfig},
@@ -64,6 +64,7 @@ use crate::{
 };
 
 mod accounts;
+mod crew_panel;
 mod history_skills;
 mod hotkey;
 mod planner;
@@ -753,6 +754,10 @@ pub enum BarAction {
     },
     SetMic(bool),
     SetOverlayVisible(bool),
+    PauseSession,
+    ResumeSession,
+    StopCurrentGoal,
+    SetSessionActionSpeed(ActionSpeed),
     Disconnect,
     EmergencyStop,
     SetWakeWord(bool),
@@ -817,7 +822,29 @@ pub enum SettingsTab {
     Wake,
     Actions,
     Planner,
+    Crew,
     Diagnostics,
+}
+
+/// Map explicit desktop live-control UI actions onto session `ControlCommand`s.
+fn session_live_control_command(action: &BarAction) -> Option<ControlCommand> {
+    match action {
+        BarAction::PauseSession => Some(ControlCommand::Pause),
+        BarAction::ResumeSession => Some(ControlCommand::Resume),
+        BarAction::StopCurrentGoal => Some(ControlCommand::StopGoal),
+        BarAction::SetSessionActionSpeed(speed) => Some(ControlCommand::SetActionSpeed(*speed)),
+        _ => None,
+    }
+}
+
+/// `action_speed` is pushed live via `ControlCommand::SetActionSpeed` and
+/// `physical_input_priority` only applies to newly created run controls, so
+/// changing either alone must not tear down and restart an active session.
+fn llm_restart_required(prev: &LlmConfig, next: &LlmConfig) -> bool {
+    let mut a = prev.clone();
+    a.action_speed = next.action_speed;
+    a.physical_input_priority = next.physical_input_priority;
+    a != *next
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -3963,6 +3990,23 @@ fn spawn_driver(
                                 );
                             }
                         }
+                        BarAction::PauseSession
+                        | BarAction::ResumeSession
+                        | BarAction::StopCurrentGoal
+                        | BarAction::SetSessionActionSpeed(_) => {
+                            if let Some(session) = &active
+                                && let Some(cmd) = session_live_control_command(&action)
+                                && session.control.send(cmd).await.is_err()
+                            {
+                                emit_session(
+                                    &events,
+                                    &repaint,
+                                    SessionEvent::Log(
+                                        "桌面会话已断开，实时控制命令未送达".into(),
+                                    ),
+                                );
+                            }
+                        }
                         BarAction::UpdateSessionContext(context) => {
                             prefs.set_session_context(context);
                         }
@@ -4150,7 +4194,15 @@ fn spawn_driver(
                             }
                             auto_update_enabled = next_auto_update;
                             let new_llm = base_opts.llm_config();
-                            if active.is_some() && prev_llm != new_llm {
+                            if prev_llm.action_speed != new_llm.action_speed
+                                && let Some(session) = &active
+                            {
+                                let _ = session
+                                    .control
+                                    .send(ControlCommand::SetActionSpeed(new_llm.action_speed))
+                                    .await;
+                            }
+                            if active.is_some() && llm_restart_required(&prev_llm, &new_llm) {
                                 let had_mic = active.as_ref().is_some_and(|s| s.has_mic);
                                 stop_active(&mut active).await;
                                 if new_llm.is_ready() || new_llm.is_skydive() {
@@ -4850,6 +4902,7 @@ struct BarApp {
     global_hotkey: hotkey::GlobalHotkeyHandle,
     global_hotkey_enabled: bool,
     hotkey_callback: Option<hotkey::HotkeyCallback>,
+    crew_panel: crew_panel::CrewPanelState,
     #[cfg(windows)]
     windows_drag: windows_drag::WindowsDragController,
 }
@@ -4919,6 +4972,7 @@ impl BarApp {
             global_hotkey: hotkey::GlobalHotkeyHandle::disabled(),
             global_hotkey_enabled: false,
             hotkey_callback: None,
+            crew_panel: crew_panel::CrewPanelState::default(),
             #[cfg(windows)]
             windows_drag: windows_drag::WindowsDragController::default(),
         }
@@ -11135,6 +11189,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
 
     let palette = Palette::for_theme(opts.bar_theme());
     let shutdown_tx = action_tx.clone();
+    let bar_runtime = runtime.clone();
     let ui_result = eframe::run_native(
         "Landdive",
         native_options,
@@ -11168,21 +11223,21 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 mark,
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             );
-            Ok(Box::new(
-                BarApp::new(
-                    opts,
-                    wordmark_light,
-                    wordmark_dark,
-                    mark,
-                    action_tx,
-                    event_rx,
-                    repaint,
-                    state_path,
-                    initial_position,
-                    tray,
-                )
-                .with_global_hotkey(hotkey_callback),
-            ))
+            let mut app = BarApp::new(
+                opts,
+                wordmark_light,
+                wordmark_dark,
+                mark,
+                action_tx,
+                event_rx,
+                repaint,
+                state_path,
+                initial_position,
+                tray,
+            )
+            .with_global_hotkey(hotkey_callback);
+            app.crew_panel.set_runtime_handle(bar_runtime.clone());
+            Ok(Box::new(app))
         }),
     );
 
@@ -15563,7 +15618,7 @@ mod tests {
         app.state.pane = Some(BarPane::Settings);
         let now = Instant::now();
         assert!(!app.state.settings.llm.is_skydive());
-        assert_eq!(settings::visible_settings_tabs().len(), 8);
+        assert_eq!(settings::visible_settings_tabs().len(), 9);
         for tab in settings::visible_settings_tabs() {
             app.state.settings.tab = tab;
             let mut out = ctx.run_ui(
@@ -15790,5 +15845,97 @@ mod tests {
         assert_eq!(cli.ios_view(), IosView::Text);
         assert!(cli.cli_config_override_flags().contains(&"--ios-view"));
         Ok(())
+    }
+
+    #[test]
+    fn crew_settings_tab_renders_in_full_and_inline_windows() -> Result<()> {
+        let ctx = egui::Context::default();
+        let opts = Options::parse_from([
+            "landdive",
+            "--bar",
+            "--mode",
+            "windows",
+            "--provider",
+            "ollama",
+        ]);
+        let (mut app, _rx) = test_bar_app(&ctx, opts);
+        configure_visuals(&ctx, &app.palette);
+        let now = Instant::now();
+
+        let groups = settings::settings_nav_groups();
+        assert_eq!(groups.len(), 4);
+        assert_eq!(settings::visible_settings_tabs().len(), 9);
+
+        // Full settings window at 920x520: Crew stays selected across repeated frames
+        // and polls a live handle (or global slot) without panicking.
+        app.open_full_settings(&ctx);
+        app.state.settings.tab = SettingsTab::Crew;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(settings::FULL_SETTINGS_WIDTH, settings::FULL_SETTINGS_HEIGHT),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.full_settings_ui(ui, &ctx, now),
+            );
+            assert_eq!(app.state.settings.tab, SettingsTab::Crew);
+            out.textures_delta.clear();
+        }
+
+        // Inline settings drawer at 760x560 also renders Crew without panic.
+        app.state.expanded = true;
+        app.state.pane = Some(BarPane::Settings);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(760.0, 560.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.expanded_ui(ui, &ctx, now),
+        );
+        out.textures_delta.clear();
+        assert_eq!(app.state.settings.tab, SettingsTab::Crew);
+        Ok(())
+    }
+
+    #[test]
+    fn session_live_control_actions_map_to_control_commands() {
+        assert_eq!(
+            session_live_control_command(&BarAction::PauseSession),
+            Some(ControlCommand::Pause)
+        );
+        assert_eq!(
+            session_live_control_command(&BarAction::ResumeSession),
+            Some(ControlCommand::Resume)
+        );
+        assert_eq!(
+            session_live_control_command(&BarAction::StopCurrentGoal),
+            Some(ControlCommand::StopGoal)
+        );
+        assert_eq!(
+            session_live_control_command(&BarAction::SetSessionActionSpeed(
+                ActionSpeed::Deliberate
+            )),
+            Some(ControlCommand::SetActionSpeed(ActionSpeed::Deliberate))
+        );
+        assert_eq!(session_live_control_command(&BarAction::Disconnect), None);
+        assert_eq!(
+            session_live_control_command(&BarAction::EmergencyStop),
+            None,
+            "EmergencyStop must keep going through stop_active (double-Esc path), not ControlCommand::Pause"
+        );
+
+        let mut cfg = LlmConfig::default();
+        let base = cfg.clone();
+        cfg.action_speed = ActionSpeed::Fast;
+        cfg.physical_input_priority = !cfg.physical_input_priority;
+        assert!(!llm_restart_required(&base, &cfg));
+        cfg.model = "another-model".into();
+        assert!(llm_restart_required(&base, &cfg));
     }
 }
