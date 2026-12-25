@@ -189,10 +189,13 @@ begin
         Break;
       end;
 
-      if GetExitCodeProcess(ProcHandle, ExitCode) and (ExitCode <> STILL_ACTIVE) then
+      if GetExitCodeProcess(ProcHandle, ExitCode) then
       begin
-        Log(Format('PID %d reported exit code %d; continuing.', [Pid, ExitCode]));
-        Break;
+        if ExitCode <> STILL_ACTIVE then
+        begin
+          Log(Format('PID %d reported exit code %d; continuing.', [Pid, ExitCode]));
+          Break;
+        end;
       end;
 
       ElapsedMs := ElapsedMs + WAITPID_POLL_SLICE_MS;
