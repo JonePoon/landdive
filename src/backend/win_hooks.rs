@@ -123,6 +123,78 @@ impl DoubleEscDetector {
     }
 }
 
+/// Pure state machine tracking recent physical (non-injected) user keyboard/mouse activity.
+#[derive(Clone, Debug)]
+pub struct UserActivityTracker {
+    idle_window: Duration,
+    last_activity: Option<Instant>,
+}
+
+impl UserActivityTracker {
+    pub fn new(idle_window: Duration) -> Self {
+        Self {
+            idle_window,
+            last_activity: None,
+        }
+    }
+
+    /// Record a keyboard or mouse input event. Injected events are ignored so the agent
+    /// never mistakes its own synthetic input for physical user takeover.
+    pub fn record_input(&mut self, at: Instant, injected: bool) {
+        if injected {
+            return;
+        }
+        self.last_activity = Some(at);
+    }
+
+    /// Returns `true` while physical user input occurred within `idle_window`.
+    pub fn is_active(&self, now: Instant) -> bool {
+        self.last_activity
+            .is_some_and(|last| now.saturating_duration_since(last) < self.idle_window)
+    }
+}
+
+/// Global physical user keyboard/mouse activity monitor.
+///
+/// Never intercepts or swallows user input (`CallNextHookEx` is always called) and ignores
+/// injected events (`LLKHF_INJECTED` / `LLMHF_INJECTED`).
+pub struct PhysicalInputMonitor {
+    #[cfg(windows)]
+    thread_id: u32,
+    #[cfg(windows)]
+    done_rx: Option<std::sync::mpsc::Receiver<()>>,
+    #[cfg(windows)]
+    join: Option<std::thread::JoinHandle<()>>,
+    #[cfg(not(windows))]
+    _tx: watch::Sender<bool>,
+}
+
+impl PhysicalInputMonitor {
+    /// Start monitoring physical keyboard and mouse activity.
+    ///
+    /// The returned `watch::Receiver<bool>` starts at `false`, flips to `true` on physical
+    /// user input, and returns to `false` once `idle_window` elapses without physical input.
+    pub fn start(idle_window: Duration) -> Result<(Self, watch::Receiver<bool>)> {
+        #[cfg(windows)]
+        {
+            win_input_impl::start(idle_window)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = idle_window;
+            let (tx, rx) = watch::channel(false);
+            Ok((Self { _tx: tx }, rx))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PhysicalInputMonitor {
+    fn drop(&mut self) {
+        win_impl::stop(self.thread_id, self.done_rx.take(), self.join.take());
+    }
+}
+
 /// Active global double-Esc emergency stop listener.
 ///
 /// Dropping this handle cleanly unhooks `WH_KEYBOARD_LL` and stops the hook thread.
@@ -197,11 +269,7 @@ mod win_impl {
         static HOOK_STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
     }
 
-    unsafe extern "system" fn keyboard_proc(
-        ncode: i32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
+    unsafe extern "system" fn keyboard_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if ncode == HC_ACTION as i32 && lparam != 0 {
             let msg = wparam as u32;
             // SAFETY: Windows guarantees `lparam` points to a valid `KBDLLHOOKSTRUCT`
@@ -261,8 +329,9 @@ mod win_impl {
                     if hook.is_null() {
                         let err = std::io::Error::last_os_error();
                         HOOK_STATE.with(|slot| *slot.borrow_mut() = None);
-                        let _ = ready_tx
-                            .send(Err(anyhow!("SetWindowsHookExW(WH_KEYBOARD_LL) failed: {err}")));
+                        let _ = ready_tx.send(Err(anyhow!(
+                            "SetWindowsHookExW(WH_KEYBOARD_LL) failed: {err}"
+                        )));
                         let _ = done_tx.send(());
                         return;
                     }
@@ -333,6 +402,191 @@ mod win_impl {
         if exited {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(windows)]
+mod win_input_impl {
+    use std::{
+        ptr,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            mpsc,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use anyhow::{Context, Result, anyhow};
+    use tokio::sync::watch;
+    use windows_sys::Win32::{
+        Foundation::{LPARAM, LRESULT, WPARAM},
+        System::Threading::GetCurrentThreadId,
+        UI::WindowsAndMessaging::{
+            CallNextHookEx, DispatchMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+            LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT,
+            PM_NOREMOVE, PM_REMOVE, PeekMessageW, SetWindowsHookExW, TranslateMessage,
+            UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_MOUSEMOVE, WM_QUIT,
+        },
+    };
+
+    use super::{PhysicalInputMonitor, UserActivityTracker};
+
+    /// Sentinel value meaning "no physical input recorded yet".
+    const NO_ACTIVITY: u64 = 0;
+    /// Throttle `WM_MOUSEMOVE` atomic updates to avoid flooding on micro-movements.
+    const MOUSE_MOVE_THROTTLE_MS: u64 = 50;
+
+    static LAST_INPUT_MS: AtomicU64 = AtomicU64::new(NO_ACTIVITY);
+    static START_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+    fn now_ms() -> u64 {
+        let base = START_EPOCH.get_or_init(Instant::now);
+        // Add 1 so 0 remains reserved for NO_ACTIVITY.
+        (Instant::now().saturating_duration_since(*base).as_millis() as u64).saturating_add(1)
+    }
+
+    fn record_physical_input(is_mouse_move: bool) {
+        let now = now_ms();
+        if is_mouse_move {
+            let prev = LAST_INPUT_MS.load(Ordering::Relaxed);
+            if prev != NO_ACTIVITY && now.saturating_sub(prev) < MOUSE_MOVE_THROTTLE_MS {
+                return;
+            }
+        }
+        LAST_INPUT_MS.store(now, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn input_keyboard_proc(
+        ncode: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if ncode == HC_ACTION as i32 && lparam != 0 {
+            let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+            let injected = (kb.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0;
+            if !injected {
+                record_physical_input(false);
+            }
+        }
+        unsafe { CallNextHookEx(ptr::null_mut(), ncode, wparam, lparam) }
+    }
+
+    unsafe extern "system" fn input_mouse_proc(
+        ncode: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if ncode == HC_ACTION as i32 && lparam != 0 {
+            let ms = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+            let injected = (ms.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0;
+            if !injected {
+                record_physical_input(wparam as u32 == WM_MOUSEMOVE);
+            }
+        }
+        unsafe { CallNextHookEx(ptr::null_mut(), ncode, wparam, lparam) }
+    }
+
+    pub(super) fn start(
+        idle_window: Duration,
+    ) -> Result<(PhysicalInputMonitor, watch::Receiver<bool>)> {
+        let _ = START_EPOCH.get_or_init(Instant::now);
+        LAST_INPUT_MS.store(NO_ACTIVITY, Ordering::Relaxed);
+
+        let (watch_tx, watch_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32>>(1);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+
+        let join = thread::Builder::new()
+            .name("landdive-input-prio".into())
+            .spawn(move || {
+                // SAFETY: Win32 thread-local message queue and low-level hook lifecycle.
+                unsafe {
+                    let tid = GetCurrentThreadId();
+                    let mut msg = std::mem::zeroed::<MSG>();
+                    PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_NOREMOVE);
+
+                    let kb_hook: HHOOK = SetWindowsHookExW(
+                        WH_KEYBOARD_LL,
+                        Some(input_keyboard_proc),
+                        ptr::null_mut(),
+                        0,
+                    );
+                    if kb_hook.is_null() {
+                        let err = std::io::Error::last_os_error();
+                        let _ = ready_tx.send(Err(anyhow!(
+                            "SetWindowsHookExW(WH_KEYBOARD_LL) failed: {err}"
+                        )));
+                        let _ = done_tx.send(());
+                        return;
+                    }
+
+                    let mouse_hook: HHOOK =
+                        SetWindowsHookExW(WH_MOUSE_LL, Some(input_mouse_proc), ptr::null_mut(), 0);
+                    if mouse_hook.is_null() {
+                        let err = std::io::Error::last_os_error();
+                        let _ = UnhookWindowsHookEx(kb_hook);
+                        let _ = ready_tx
+                            .send(Err(anyhow!("SetWindowsHookExW(WH_MOUSE_LL) failed: {err}")));
+                        let _ = done_tx.send(());
+                        return;
+                    }
+
+                    let _ = ready_tx.send(Ok(tid));
+
+                    let base = *START_EPOCH.get_or_init(Instant::now);
+                    let mut tracker = UserActivityTracker::new(idle_window);
+                    let mut last_seen_ms = NO_ACTIVITY;
+                    let mut last_sent = false;
+                    let mut quit = false;
+
+                    while !quit {
+                        while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                            if msg.message == WM_QUIT {
+                                quit = true;
+                                break;
+                            }
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        if quit {
+                            break;
+                        }
+
+                        let seen = LAST_INPUT_MS.load(Ordering::Relaxed);
+                        if seen != NO_ACTIVITY && seen != last_seen_ms {
+                            last_seen_ms = seen;
+                            let at = base + Duration::from_millis(seen.saturating_sub(1));
+                            tracker.record_input(at, false);
+                        }
+                        let active = tracker.is_active(Instant::now());
+                        if active != last_sent {
+                            last_sent = active;
+                            let _ = watch_tx.send(active);
+                        }
+
+                        thread::sleep(Duration::from_millis(30));
+                    }
+
+                    let _ = UnhookWindowsHookEx(mouse_hook);
+                    let _ = UnhookWindowsHookEx(kb_hook);
+                    let _ = done_tx.send(());
+                }
+            })
+            .context("Failed to spawn Windows physical input priority thread")?;
+
+        let thread_id = ready_rx
+            .recv_timeout(Duration::from_secs(3))
+            .context("Timed out waiting for Windows physical input priority hook startup")??;
+
+        Ok((
+            PhysicalInputMonitor {
+                thread_id,
+                done_rx: Some(done_rx),
+                join: Some(join),
+            },
+            watch_rx,
+        ))
     }
 }
 
@@ -414,6 +668,50 @@ mod tests {
     fn global_esc_stop_starts_and_drops_cleanly() -> Result<()> {
         for _ in 0..3 {
             let (guard, rx) = GlobalEscStop::start()?;
+            assert!(!*rx.borrow());
+            drop(guard);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn user_activity_tracker_ignores_injected_and_expires_after_idle_window() {
+        let mut tracker = UserActivityTracker::new(Duration::from_millis(500));
+        let t0 = Instant::now();
+
+        assert!(!tracker.is_active(t0));
+
+        // Injected input must be ignored completely.
+        tracker.record_input(t0, true);
+        assert!(!tracker.is_active(t0));
+        assert!(!tracker.is_active(t0 + Duration::from_millis(10)));
+
+        // Physical input marks user active until idle_window elapses.
+        tracker.record_input(t0 + Duration::from_millis(100), false);
+        assert!(tracker.is_active(t0 + Duration::from_millis(100)));
+        assert!(tracker.is_active(t0 + Duration::from_millis(599)));
+        assert!(!tracker.is_active(t0 + Duration::from_millis(600)));
+
+        // Clock rollback (now < last_activity) must not panic and remains active.
+        assert!(tracker.is_active(t0));
+    }
+
+    #[test]
+    fn user_activity_tracker_ignores_injected_events_after_physical_input() {
+        let mut tracker = UserActivityTracker::new(Duration::from_millis(500));
+        let t0 = Instant::now();
+        tracker.record_input(t0, false);
+        assert!(tracker.is_active(t0 + Duration::from_millis(100)));
+
+        // Synthetic agent input must not refresh the physical activity timestamp.
+        tracker.record_input(t0 + Duration::from_millis(450), true);
+        assert!(!tracker.is_active(t0 + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn physical_input_monitor_starts_and_drops_cleanly() -> Result<()> {
+        for _ in 0..2 {
+            let (guard, rx) = PhysicalInputMonitor::start(Duration::from_millis(500))?;
             assert!(!*rx.borrow());
             drop(guard);
         }
