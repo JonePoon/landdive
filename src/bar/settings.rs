@@ -32,7 +32,7 @@ struct SettingsUiFlags {
     close_full: bool,
 }
 
-/// All eight settings tabs stay reachable regardless of whether the active
+/// All nine settings tabs stay reachable regardless of whether the active
 /// provider is Skydive or a third-party multi-LLM provider. Entitlement locks
 /// and enterprise `policy.toml` locks are surfaced inside panels, not hidden.
 pub(super) fn visible_settings_tabs() -> Vec<SettingsTab> {
@@ -44,14 +44,19 @@ pub(super) fn visible_settings_tabs() -> Vec<SettingsTab> {
         SettingsTab::Wake,
         SettingsTab::Actions,
         SettingsTab::Planner,
+        SettingsTab::Crew,
         SettingsTab::Diagnostics,
     ]
 }
 
-/// Left-rail 4 groups x 2 items (design v1.0 QA) mapping onto all eight SettingsTab.
+/// Left-rail 4 groups mapping onto all nine SettingsTab ("模型与规划" has 3 items,
+/// adding one 22px button + 4px gap that fits well inside the 520px window).
 pub(super) fn settings_nav_groups() -> [(&'static str, &'static [SettingsTab]); 4] {
     [
-        ("模型与规划", &[SettingsTab::Llm, SettingsTab::Planner]),
+        (
+            "模型与规划",
+            &[SettingsTab::Llm, SettingsTab::Planner, SettingsTab::Crew],
+        ),
         ("语音与唤醒", &[SettingsTab::Audio, SettingsTab::Wake]),
         ("控制与权益", &[SettingsTab::Actions, SettingsTab::Account]),
         ("通用与系统", &[SettingsTab::General, SettingsTab::Diagnostics]),
@@ -67,6 +72,7 @@ fn settings_tab_label(tab: SettingsTab, actions_count: usize) -> String {
         SettingsTab::Wake => "唤醒词".into(),
         SettingsTab::Actions => format!("快捷动作 ({actions_count})"),
         SettingsTab::Planner => "规划器".into(),
+        SettingsTab::Crew => "工程团队".into(),
         SettingsTab::Diagnostics => "诊断".into(),
     }
 }
@@ -187,7 +193,7 @@ impl BarApp {
         self.handle_settings_flags(ctx, now, flags);
     }
 
-    /// Option A full settings window: 160px left rail (5 groups / 8 tabs), right
+    /// Option A full settings window: 160px left rail (4 groups / 9 tabs), right
     /// scrolling content area, fixed bottom SaveStatus bar, and close/restore.
     pub(super) fn full_settings_ui(
         &mut self,
@@ -462,7 +468,9 @@ impl BarApp {
         id_salt: &str,
     ) {
         let p = self.palette;
-        let narrow_full = scroll_height > SETTINGS_HEIGHT && ui.available_width() < 760.0;
+        let narrow_full = (scroll_height > SETTINGS_HEIGHT
+            || matches!(self.state.settings.tab, SettingsTab::Crew))
+            && ui.available_width() < 760.0;
         let scroll_area = if narrow_full {
             ScrollArea::both()
         } else {
@@ -533,6 +541,9 @@ impl BarApp {
                     SettingsTab::Diagnostics => {
                         self.settings_diagnostics_tab(ui, ctx, &p, now);
                     }
+                    SettingsTab::Crew => {
+                        self.settings_crew_tab(ui);
+                    }
                 }
             });
     }
@@ -597,7 +608,7 @@ impl BarApp {
                         true,
                         ButtonSpec::GHOST,
                     )
-                    .on_hover_text("在完整设置窗口中查看全部 8 项配置");
+                    .on_hover_text("在完整设置窗口中查看全部 9 项配置");
                     if open_full.clicked() {
                         flags.open_full = true;
                     }
@@ -650,14 +661,17 @@ mod nav_tests {
     use super::*;
 
     #[test]
-    fn settings_nav_groups_cover_all_eight_tabs_once() {
+    fn settings_nav_groups_cover_all_nine_tabs_once() {
         let visible = visible_settings_tabs();
-        assert_eq!(visible.len(), 8);
-        let flattened: Vec<SettingsTab> = settings_nav_groups()
+        assert_eq!(visible.len(), 9);
+        assert!(visible.contains(&SettingsTab::Crew));
+        let groups = settings_nav_groups();
+        assert_eq!(groups.len(), 4);
+        let flattened: Vec<SettingsTab> = groups
             .into_iter()
             .flat_map(|(_, items)| items.iter().copied())
             .collect();
-        assert_eq!(flattened.len(), 8);
+        assert_eq!(flattened.len(), 9);
         for tab in visible {
             assert_eq!(
                 flattened.iter().filter(|&&t| t == tab).count(),
@@ -665,6 +679,19 @@ mod nav_tests {
                 "{tab:?} must appear exactly once in left rail"
             );
         }
+        assert_eq!(groups[0].0, "模型与规划");
+        assert_eq!(
+            groups[0].1,
+            &[SettingsTab::Llm, SettingsTab::Planner, SettingsTab::Crew]
+        );
+    }
+
+    #[test]
+    fn crew_tab_label_and_normalize_keep_crew_selected() {
+        assert_eq!(settings_tab_label(SettingsTab::Crew, 0), "工程团队");
+        let mut tab = SettingsTab::Crew;
+        normalize_settings_tab(&mut tab);
+        assert_eq!(tab, SettingsTab::Crew);
     }
 
     #[test]
