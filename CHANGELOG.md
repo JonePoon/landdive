@@ -1,6 +1,18 @@
 # 变更日志 (Changelog)
 
-## v0.17.0 (Unreleased) — 对标 Freefall v0.15.0 工程加固、全多 LLM 跨会话任务记忆与三协议推理/加速升级
+## v0.17.0 (2026-12-25) — 对标 Freefall 上游工程加固（安全护栏 / 代理闭环 / 输入与协议对齐）、全多 LLM 跨会话任务记忆与三协议推理/加速升级
+
+### Freefall 上游安全与代理闭环移植（独立重写，零上游代码搬运）
+- **Shell 混淆归一与开关级拦截 (`src/llm/safety.rs`)**：新增 `normalize_windows_shell`，把 unicode 破折号、`^`/反引号转义、引号拼接、`%COMSPEC%`/`$env:ComSpec` 展开统一还原后再匹配；新增 `match_shell_exec_switches` 识别 `powershell`/`pwsh` 的 `-e/-ec/-en/-enc/-encodedcommand` 缩写与 `cmd /e:on /c`、`cmd /d /s /k` 等开关组合，`powershell -w hidden -enc`、`pwsh -enc`、`po^wershell`、引号/反引号拼接与明文 `powershell -enc` 同级拦截，正常 `-ExecutionPolicy Bypass`、`Get-Date`、`cmd /e:on ver` 不误伤。
+- **个人数据交接过确认 (`src/llm/safety.rs`)**：新增 `match_personal_data_handover`，`share/upload/allow access/sync/connect/send my` 等动作词与 `contacts/location/photos/files/documents/personal info/phone numbers/email addresses/calendar/health data`（含中文「通讯录/联系人/位置/照片/个人资料/手机号/邮箱地址/日历/健康数据」）共现时触发确认；`csv/ics/pdf/icloud/account/local disk` 等本地或结构化反例不误报。
+- **未闭合 ` thinking` 不再执行草稿 (`src/llm/prompt.rs`)**：新增 `has_unclosed_think`，`parse_agent_turn` 对未闭合 think 直接拒绝并把反馈交给模型重规划；`strip_think_tags` 不再从思考块里「捞出」第一个 `{` 之后的草稿 JSON 执行，闭合 think 后的合法指令照常解析。
+- **Drive 模式回车发送确认 (`src/llm/safety.rs`, `src/llm/agent.rs`, `src/backend/win_uia.rs`)**：UIA 元素新增 `focused`/`multiline`（多行 Edit 判定 48px 高），聚焦单行 Edit/ComboBox 时回车/换行文本/Enter 热键注入 **amber 普通确认**（`high_risk=false`）；多行文档编辑器普通回车豁免换行不弹窗，Ctrl+Enter 仍确认。
+- **动作签名重复护栏与连续拒绝早停 (`src/llm/agent.rs`)**：新增 `ActionLoopGuard`（与画面 `frame_delta` 无关，坐标 ±像素容差去重）：同一动作批连续 6 次、同一 `computer.open` 目标连续 4 次即拦截并提示；连续 3 轮动作全部被拒/失败自动终止并记录原因。
+- **无回执发送保护 (`src/llm/agent.rs`)**：执行回执超时视为「可能已发送」，新增 `NoAckTracker`，下一次发送类命令（Enter、含换行文本、带发送语义的点击/热键）自动插入 `high_risk=false` 的重新确认横幅。
+- **MCP 直连加闸与超时 (`src/mcp.rs`)**：无任务上下文的 `desktop_click` 必须携带非空 `reason` 或 UIA 元素目标，否则返回需确认错误且不打开后端；所有 MCP 工具套 `tokio::time::timeout`（observe 10s / 其它 15s），超时返回 `isError` 结构化错误而非挂死；`desktop_observe` 等超时审计记录为拒绝。
+- **整字素键入与空闲轮询重叠 (`src/backend/windows.rs`, `src/backend/mod.rs`)**：`utf16_char_batches` 改用 `unicode-segmentation` 字素簇切分、每批 ≤20 UTF-16 单元（ZWJ 家庭 emoji、组合音标、国旗不拆断）；`Backend` 以 `sleep_burst_start` 锚点计算已等待时长，连续 `computer.sleep`/`wait` 批重叠不叠加，非 sleep 指令、`reset()` 或按住输入（新增 `has_holds()`）清零基线。
+- **设备平台上下文对齐 (`src/protocol.rs`)**：Windows 模式 `computer.platform` 由 `"macos"` 更正为 `"windows"` 并下发 `keyboard.keys=[f1..f12]`，上下文写明「this device is Windows, not a Mac」，非 Windows 设备保持原描述。
+- **验证门禁**：新增回归测试覆盖上述全部向量；`cargo test --lib`、`--bin landdive`、`tests/governance_contracts.rs`、`tests/property_invariants.rs` 与 `cargo clippy --bin landdive --lib --tests -- -D warnings` 全绿。版本号升至 `0.17.0`（Cargo.toml / Cargo.lock / README 徽章与下载文件名同步）。
 
 ### 截屏 10s 卡顿容错、实时陈旧帧防护与 Skydive 403 修复 (`src/session.rs`, `src/llm/stream.rs`, `src/llm/agent.rs`, `src/llm/live.rs`, `src/auth.rs`)
 - **中途截屏 10s 指数退避容错**：`Session::frames()` 区分首帧失败（3 次即断）与中途截屏卡顿，失败时立即清空新鲜帧交付标记以阻塞误操作输入，按 `150ms → 1s` 指数退避并同时监听 `display_changed()`，在 `10s` 宽限期内自动恢复并上报状态日志。

@@ -84,6 +84,10 @@ pub struct Backend {
     input: Input,
     actions: Actions,
     pub step: u8,
+    /// Anchor instant of the current run of back-to-back idle `computer.sleep` batches.
+    /// Elapsed time since this anchor is subtracted from later sleep requests so independent
+    /// polling batches overlap instead of stacking (upstream 65c9737 semantics).
+    sleep_burst_start: Option<tokio::time::Instant>,
 }
 
 async fn open_linux_overlay(
@@ -307,6 +311,7 @@ impl Backend {
             input,
             actions: opts.actions.clone(),
             step: 1,
+            sleep_burst_start: None,
         })
     }
 
@@ -323,6 +328,14 @@ impl Backend {
             linux.restore_display(&mut self.renderer).await?;
         }
         Ok(())
+    }
+
+    pub fn has_holds(&self) -> bool {
+        match &self.input {
+            Input::Windows(windows) => windows.has_holds(),
+            Input::Linux(linux) => !linux.modifiers.is_empty(),
+            _ => false,
+        }
     }
 
     pub fn modifiers(&self) -> &[String] {
@@ -407,6 +420,9 @@ impl Backend {
                 .await?;
             return Ok(applied.cleared);
         }
+        if !matches!(kind, "computer.wait" | "computer.sleep") {
+            self.sleep_burst_start = None;
+        }
         match kind {
             "computer.stop" | "computer.hangup" => return Ok(false),
             "computer.wait" | "computer.sleep" => {
@@ -420,7 +436,17 @@ impl Backend {
                             250.0
                         }) / 1000.0
                     });
-                sleep(Duration::from_secs_f64(seconds.clamp(0.0, 2.0))).await;
+                let requested = Duration::from_secs_f64(seconds.clamp(0.0, 2.0));
+                let (wait, next_anchor) = compute_overlapped_sleep(
+                    requested,
+                    self.sleep_burst_start,
+                    tokio::time::Instant::now(),
+                    self.has_holds(),
+                );
+                self.sleep_burst_start = next_anchor;
+                if !wait.is_zero() {
+                    sleep(wait).await;
+                }
                 return Ok(false);
             }
             "computer.confirm" => {
@@ -486,6 +512,7 @@ impl Backend {
             _ => Ok(()),
         };
         self.step = 1;
+        self.sleep_burst_start = None;
         if let Some(renderer) = &self.renderer
             && let Err(e) = renderer.reset().await
         {
@@ -495,8 +522,68 @@ impl Backend {
     }
 }
 
+/// Compute the effective sleep duration for overlapping idle `computer.sleep` batches.
+/// The first sleep of a run anchors `burst_start`; later batches subtract the time already
+/// spent since that anchor (so independent polls never stack past the requested wait).
+/// Held inputs clear the anchor and force the full wait again.
+fn compute_overlapped_sleep(
+    requested: Duration,
+    burst_start: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+    has_holds: bool,
+) -> (Duration, Option<tokio::time::Instant>) {
+    if has_holds {
+        return (requested, None);
+    }
+    match burst_start {
+        Some(start) => {
+            let already_waited = now.saturating_duration_since(start);
+            (requested.saturating_sub(already_waited), Some(start))
+        }
+        None => (requested, Some(now)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overlapped_sleep_pure_rules_cover_early_deadline_and_holds() {
+        let t0 = tokio::time::Instant::now();
+        let req = Duration::from_millis(500);
+        let (w1, d1) = compute_overlapped_sleep(req, None, t0, false);
+        assert_eq!(w1, req);
+        assert_eq!(d1, Some(t0));
+        // Second poll arrives 200ms later while burst still active: only 300ms left.
+        let (w2, d2) = compute_overlapped_sleep(req, d1, t0 + Duration::from_millis(200), false);
+        assert_eq!(w2, Duration::from_millis(300));
+        assert_eq!(d2, Some(t0));
+        // A poll arriving after the requested wait has elapsed sleeps zero.
+        let (w3, _) = compute_overlapped_sleep(req, d1, t0 + Duration::from_millis(600), false);
+        assert_eq!(w3, Duration::ZERO);
+        // Held keys reset overlap and enforce full wait.
+        let (wh, dh) = compute_overlapped_sleep(req, d1, t0 + Duration::from_millis(200), true);
+        assert_eq!(wh, req);
+        assert!(dh.is_none(), "has_holds must clear overlap baseline");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sandbox_consecutive_idle_sleep_overlaps_and_non_sleep_resets() -> Result<()> {
+        let opts = Options::parse_from(["landdive"]);
+        let mut backend = Backend::open(&opts).await?;
+        assert!(!backend.has_holds());
+        let start = tokio::time::Instant::now();
+        backend.execute(&serde_json::json!({"type":"computer.sleep","seconds":0.4})).await?;
+        backend.execute(&serde_json::json!({"type":"computer.sleep","seconds":0.4})).await?;
+        let overlapped_elapsed = start.elapsed();
+        assert!(overlapped_elapsed <= Duration::from_millis(550), "two back-to-back sleeps should overlap: {overlapped_elapsed:?}");
+        // A non-sleep command resets the burst deadline, so next sleep waits full duration.
+        backend.execute(&serde_json::json!({"type":"computer.click","x":10,"y":10})).await?;
+        let s2 = tokio::time::Instant::now();
+        backend.execute(&serde_json::json!({"type":"computer.sleep","seconds":0.4})).await?;
+        assert!(s2.elapsed() >= Duration::from_millis(390), "fresh burst must wait full duration");
+        Ok(())
+    }
+
     use super::*;
     use clap::Parser;
     use serde_json::json;
@@ -608,6 +695,7 @@ mod tests {
                 input: Input::Linux(Box::new(linux)),
                 actions: Actions::default(),
                 step: 1,
+            sleep_burst_start: None,
             };
             assert!(backend.modifiers().is_empty());
         }
@@ -629,7 +717,8 @@ mod tests {
             input: Input::Linux(Box::new(linux)),
             actions: Actions::default(),
             step: 3,
-        };
+            sleep_burst_start: None,
+            };
         backend.reset().await?;
         assert_eq!(backend.step, 1);
         Ok(())
@@ -653,6 +742,7 @@ mod tests {
                 input: Input::Linux(Box::new(linux)),
                 actions: Actions::default(),
                 step: 1,
+            sleep_burst_start: None,
             };
 
             backend
@@ -704,7 +794,8 @@ mod tests {
             input: Input::Windows(Box::new(Windows::new(mon))),
             actions: Actions::default(),
             step: 1,
-        };
+            sleep_burst_start: None,
+            };
         assert_eq!(win_backend.capture_origin(), (-1920, 540));
         Ok(())
     }

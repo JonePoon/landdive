@@ -68,6 +68,8 @@ pub struct UiElementSummary {
     pub center_x: i32,
     pub center_y: i32,
     pub enabled: bool,
+    pub focused: bool,
+    pub multiline: bool,
 }
 
 /// Snapshot of the foreground window and its key visible UI controls.
@@ -513,6 +515,7 @@ impl ElementAccumulator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_visible_node(
         &mut self,
         control_type_id: i32,
@@ -520,6 +523,8 @@ impl ElementAccumulator {
         raw_automation_id: &str,
         enabled: bool,
         rect: (i32, i32, i32, i32),
+        focused: bool,
+        multiline: bool,
     ) {
         if let Some((label, is_interactive, allow_unnamed)) = classify_control_type(control_type_id)
             && let Some((x, y, w, h, center_x, center_y)) = map_rect_to_screen(rect, self.viewport)
@@ -542,6 +547,8 @@ impl ElementAccumulator {
                         center_x,
                         center_y,
                         enabled,
+                        focused,
+                        multiline,
                     };
                     if is_interactive {
                         self.interactive.push(summary);
@@ -614,12 +621,17 @@ fn collect_elements_and_sensitive_with_limits(
             continue;
         }
 
+        let rect_h = node.rect.3 - node.rect.1;
+        let is_multiline = node.control_type_id == 50030
+            || (node.control_type_id == 50004 && rect_h >= 48);
         acc.record_visible_node(
             node.control_type_id,
             &node.name,
             &node.automation_id,
             node.enabled,
             node.rect,
+            false,
+            is_multiline,
         );
 
         if depth < max_depth {
@@ -1161,7 +1173,14 @@ mod win_impl {
                 let _pid = el.CachedProcessId().unwrap_or(0);
 
                 if let Some(r) = rect {
-                    acc.record_visible_node(control_type_id, &name, &automation_id, enabled, r);
+                    let focused = if matches!(control_type_id, 50004 | 50030 | 50003) {
+                        el.CurrentHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    let multiline = control_type_id == 50030
+                        || (control_type_id == 50004 && (r.3 - r.1) >= 48);
+                    acc.record_visible_node(control_type_id, &name, &automation_id, enabled, r, focused, multiline);
                 }
 
                 if depth < MAX_WALK_DEPTH
@@ -1564,6 +1583,8 @@ mod tests {
     fn format_for_prompt_respects_4000_byte_limit_with_multibyte_chinese() {
         let elements: Vec<UiElementSummary> = (1..=150)
             .map(|i| UiElementSummary {
+                focused: false,
+                multiline: false,
                 index: i,
                 control_type: "Button".into(),
                 name: format!("中文按钮名称测试项目编号_{i}_非常长的控件描述文本"),

@@ -294,18 +294,37 @@ impl McpServer {
             return Ok(tool_error(msg));
         }
 
-        let response = match name {
-            "desktop_observe" => self.tool_desktop_observe(args, &policy).await,
-            "desktop_click" => self.tool_desktop_click(args).await,
-            "desktop_type" => self.tool_desktop_type(args).await,
-            "desktop_hotkey" => self.tool_desktop_hotkey(args).await,
-            "desktop_open" => self.tool_desktop_open(args).await,
-            "desktop_ink_annotate" => self.tool_desktop_ink_annotate(args).await,
-            "desktop_ink_clear" => self.tool_desktop_ink_clear().await,
-            "desktop_list_skills" => tool_desktop_list_skills(args),
-            other => {
-                record_audit("mcp", other, &audit_target, false, "unknown tool");
-                return Err(ToolDispatchError::UnknownTool(other.to_owned()));
+        if !matches!(
+            name,
+            "desktop_observe" | "desktop_click" | "desktop_type" | "desktop_hotkey"
+                | "desktop_open" | "desktop_ink_annotate" | "desktop_ink_clear" | "desktop_list_skills"
+        ) {
+            record_audit("mcp", name, &audit_target, false, "unknown tool");
+            return Err(ToolDispatchError::UnknownTool(name.to_owned()));
+        }
+        let timeout_dur = mcp_tool_timeout(name);
+        let fut = async {
+            match name {
+                "desktop_observe" => self.tool_desktop_observe(args, &policy).await,
+                "desktop_click" => self.tool_desktop_click(args).await,
+                "desktop_type" => self.tool_desktop_type(args).await,
+                "desktop_hotkey" => self.tool_desktop_hotkey(args).await,
+                "desktop_open" => self.tool_desktop_open(args).await,
+                "desktop_ink_annotate" => self.tool_desktop_ink_annotate(args).await,
+                "desktop_ink_clear" => self.tool_desktop_ink_clear().await,
+                "desktop_list_skills" => tool_desktop_list_skills(args),
+                _ => unreachable!(),
+            }
+        };
+        let response = match tokio::time::timeout(timeout_dur, fut).await {
+            Ok(value) => value,
+            Err(_) => {
+                let msg = format!(
+                    "MCP 工具 `{name}` 执行超时（{} 秒内未响应），已安全中止本次调用，请稍后重试",
+                    timeout_dur.as_secs()
+                );
+                record_audit("mcp", name, &audit_target, false, &msg);
+                return Ok(tool_error(msg));
             }
         };
 
@@ -409,6 +428,11 @@ impl McpServer {
             },
         };
         let hint = args.get("reason").and_then(Value::as_str).unwrap_or("");
+        if let Some(reason_needed) = mcp_untasked_pixel_needs_confirm("desktop_click", args) {
+            return tool_error(format!(
+                "Confirmation required: {reason_needed}。请在参数中附带明确的 `reason`（经用户确认的操作目的）后重试。"
+            ));
+        }
 
         let cmd = json!({
             "type": "computer.click",
@@ -760,6 +784,34 @@ fn tool_ok(text: impl Into<String>) -> Value {
         ],
         "isError": false,
     })
+}
+
+/// Pure pixel operations in an untasked direct MCP context require either an
+/// explicit human-approved `reason` or a concrete UIA element target.
+fn mcp_untasked_pixel_needs_confirm(tool: &str, args: &Value) -> Option<&'static str> {
+    if !matches!(tool, "desktop_click" | "desktop_drag" | "desktop_mouse_up") {
+        return None;
+    }
+    let has_reason = args
+        .get("reason")
+        .and_then(Value::as_str)
+        .is_some_and(|r| !r.trim().is_empty());
+    let has_uia_target = ["element_index", "uia_index", "element"]
+        .iter()
+        .any(|k| args.get(*k).is_some_and(|v| !v.is_null()));
+    if has_reason || has_uia_target {
+        None
+    } else {
+        Some("无任务上下文且未说明操作目的（reason）或未指定 UIA 元素的直连像素操作需先获得用户确认")
+    }
+}
+
+fn mcp_tool_timeout(tool: &str) -> std::time::Duration {
+    if tool == "desktop_observe" {
+        std::time::Duration::from_secs(10)
+    } else {
+        std::time::Duration::from_secs(15)
+    }
 }
 
 fn tool_error(text: impl Into<String>) -> Value {
@@ -1369,6 +1421,35 @@ pub async fn run(opts: Options) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn untasked_pixel_click_needs_confirm_while_reasoned_click_runs() {
+        let mut server = sandbox_server();
+        let blocked = server.tool_desktop_click(&json!({"x": 40, "y": 40})).await;
+        assert_eq!(blocked["isError"], true);
+        let msg = blocked["content"][0]["text"].as_str().unwrap_or("");
+        assert!(msg.contains("Confirmation required") && msg.contains("reason"), "msg: {msg}");
+        assert!(server.backend.is_none(), "blocked click must not open backend");
+
+        // UIA element target or explicit reason bypasses the untasked gate.
+        assert!(mcp_untasked_pixel_needs_confirm("desktop_click", &json!({"x":1,"y":2,"element_index":3})).is_none());
+        let allowed = server.tool_desktop_click(&json!({"x": 40, "y": 40, "reason": "点击用户确认的确定按钮"})).await;
+        assert_eq!(allowed["isError"], false, "reasoned click in sandbox should succeed: {allowed}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mcp_tool_timeout_returns_tool_error_shape() {
+        let timeout_res = tokio::time::timeout(
+            mcp_tool_timeout("desktop_observe"),
+            tokio::time::sleep(std::time::Duration::from_secs(60)),
+        ).await;
+        assert!(timeout_res.is_err(), "hung capture must hit timeout");
+        let err = tool_error("MCP 工具 desktop_observe 执行超时");
+        assert_eq!(err["isError"], true);
+        assert!(err["content"][0]["text"].as_str().unwrap().contains("超时"));
+        assert_eq!(mcp_tool_timeout("desktop_observe"), std::time::Duration::from_secs(10));
+        assert_eq!(mcp_tool_timeout("desktop_click"), std::time::Duration::from_secs(15));
+    }
+
     use super::*;
     use clap::Parser;
 

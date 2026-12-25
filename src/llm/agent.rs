@@ -1099,13 +1099,14 @@ impl AgentDriver {
         commands: Vec<Value>,
         incoming: &Incoming,
         ack_rx: &mut mpsc::UnboundedReceiver<Value>,
-    ) -> Result<(Vec<String>, bool)> {
+    ) -> Result<(Vec<String>, bool, bool, bool)> {
         if commands.is_empty() {
-            return Ok((vec!["- no commands executed".to_owned()], false));
+            return Ok((vec!["- no commands executed".to_owned()], false, false, false));
         }
 
         let mut updates = Vec::with_capacity(commands.len());
         let mut id_to_kind: HashMap<String, String> = HashMap::with_capacity(commands.len());
+        let mut id_is_acting: HashMap<String, bool> = HashMap::with_capacity(commands.len());
         let mut expected_ids = Vec::with_capacity(commands.len());
 
         for (idx, cmd) in commands.into_iter().enumerate() {
@@ -1115,6 +1116,7 @@ impl AgentDriver {
                 .unwrap_or("unknown")
                 .to_owned();
             id_to_kind.insert(cmd_id.clone(), kind);
+            id_is_acting.insert(cmd_id.clone(), is_acting_command(&cmd));
             expected_ids.push(cmd_id.clone());
             updates.push(json!({
                 "op": "ready",
@@ -1132,11 +1134,23 @@ impl AgentDriver {
         )
         .await?;
 
-        let outcomes = wait_for_command_results(ack_rx, &expected_ids).await?;
+        let outcomes = match wait_for_command_results(ack_rx, &expected_ids).await {
+            Ok(o) => o,
+            Err(e)
+                if e.chain()
+                    .any(|c| c.to_string().contains("Timed out waiting for command execution results")) =>
+            {
+                let msg = "指令执行回执超时（可能已发送）；下一次发送类操作将要求重新确认。".to_owned();
+                return Ok((vec![format!("- {msg}")], false, false, true));
+            }
+            Err(e) => return Err(e),
+        };
         let mut notes = Vec::with_capacity(expected_ids.len());
         let mut confirm_rejected = false;
         let mut succeeded_count = 0usize;
         let mut failed_count = 0usize;
+        let mut acting_attempted = 0usize;
+        let mut acting_ok = 0usize;
         let mut executed_kinds = Vec::with_capacity(expected_ids.len());
         for id in &expected_ids {
             let kind = id_to_kind
@@ -1144,6 +1158,12 @@ impl AgentDriver {
                 .map(String::as_str)
                 .unwrap_or("command");
             let ok = outcomes.get(id).copied().unwrap_or(false);
+            if id_is_acting.get(id).copied().unwrap_or(false) {
+                acting_attempted += 1;
+                if ok {
+                    acting_ok += 1;
+                }
+            }
             if ok {
                 succeeded_count += 1;
             } else {
@@ -1185,7 +1205,8 @@ impl AgentDriver {
                 &detail,
             );
         }
-        Ok((notes, confirm_rejected))
+        let all_acting_failed = acting_attempted > 0 && acting_ok == 0;
+        Ok((notes, confirm_rejected, all_acting_failed, false))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1223,7 +1244,7 @@ impl AgentDriver {
                 self.emit_log(note.clone());
             }
 
-            let (_, confirm_rejected) = self
+            let (_, confirm_rejected, _, _) = self
                 .dispatch_commands(goal_id, 0, batch.commands, incoming, ack_rx)
                 .await?;
             if confirm_rejected {
@@ -1309,7 +1330,8 @@ impl AgentDriver {
                         for note in &prepared.notes {
                             self.driver.emit_log(note.clone());
                         }
-                        self.driver
+                        let (notes, rejected, _, _) = self
+                            .driver
                             .dispatch_commands(
                                 self.goal_id,
                                 step,
@@ -1317,7 +1339,8 @@ impl AgentDriver {
                                 self.incoming,
                                 self.ack_rx,
                             )
-                            .await
+                            .await?;
+                        Ok((notes, rejected))
                     })
                 }
                 fn resolve_action<'a>(
@@ -1501,6 +1524,8 @@ impl AgentDriver {
         let mut prev_turn_was_passive = false;
         let mut last_markers: Vec<ActionMarker> = Vec::new();
         let mut stale_acting_streak: u32 = 0;
+        let mut loop_guard = ActionLoopGuard::default();
+        let mut no_ack_tracker = NoAckTracker::default();
         let mut consecutive_parse_failures: u32 = 0;
         let mut total_usage = LlmUsage::default();
         let mut total_cost_usd: f64 = 0.0;
@@ -2083,8 +2108,11 @@ impl AgentDriver {
                 turn.status,
                 turn.summary.as_deref().unwrap_or_default()
             );
-            let prepared_batch =
-                apply_command_policy(raw_commands, &hint, self.screen, &self.llm_cfg, step as usize);
+            let focus_ctx =
+                raw_uia_opt.as_ref().and_then(crate::llm::safety::focused_input_from_snapshot);
+            let prepared_batch = apply_command_policy_with_context(
+                raw_commands, &hint, self.screen, &self.llm_cfg, step as usize, focus_ctx.as_ref(),
+            );
 
             let mut step_notes = resolution_notes;
             step_notes.extend(prepared_batch.notes);
@@ -2121,6 +2149,22 @@ impl AgentDriver {
                 last_markers.clear();
             }
 
+            if let Some(msg) = loop_guard.check_plan(&commands) {
+                self.emit_log(msg.clone());
+                Self::send_status(incoming, &msg).await;
+                if let Some(obs) = &self.observer {
+                    let _ = obs.send(SessionEvent::Status { text: msg.clone(), tone: Tone::Warning });
+                }
+                update_goal_stats(goal_stats, |s| { s.stopped_early = true; s.summary = msg; });
+                return Ok(());
+            }
+
+            if let Some((title, detail)) = no_ack_tracker.consume_confirmation_if_needed(&commands, &hint) {
+                commands.insert(0, json!({
+                    "type": "computer.confirm", "title": title, "detail": detail, "high_risk": false,
+                }));
+            }
+
             // 7. Dispatch batch to Session and wait for `computer.command.results`.
             if !commands.is_empty() {
                 Self::send_status(
@@ -2129,9 +2173,12 @@ impl AgentDriver {
                 )
                 .await;
             }
-            let (exec_notes, confirm_rejected) = self
+            let (exec_notes, confirm_rejected, all_acting_failed, no_ack_timeout) = self
                 .dispatch_commands(goal_id, step, commands, incoming, ack_rx)
                 .await?;
+            if no_ack_timeout {
+                no_ack_tracker.record_missing_ack();
+            }
             step_notes.extend(exec_notes);
             last_feedback = step_notes.join("\n");
 
@@ -2143,6 +2190,17 @@ impl AgentDriver {
                     s.stopped_early = true;
                     s.summary = notice.to_owned();
                 });
+                return Ok(());
+            }
+
+            if loop_guard.record_outcome(!prev_turn_was_passive, all_acting_failed) {
+                let notice = "连续 3 轮操作均被系统拒绝或拦截，未执行任何有效动作，任务已自动终止（请检查窗口权限或提权限制）。";
+                self.emit_log(notice.to_owned());
+                Self::send_status(incoming, notice).await;
+                if let Some(obs) = &self.observer {
+                    let _ = obs.send(SessionEvent::Status { text: notice.to_owned(), tone: Tone::Warning });
+                }
+                update_goal_stats(goal_stats, |s| { s.stopped_early = true; s.summary = notice.to_owned(); });
                 return Ok(());
             }
 
@@ -2290,6 +2348,17 @@ pub(crate) fn apply_command_policy(
     llm_cfg: &LlmConfig,
     step_index: usize,
 ) -> PreparedTurnBatch {
+    apply_command_policy_with_context(raw_commands, hint, screen, llm_cfg, step_index, None)
+}
+
+pub(crate) fn apply_command_policy_with_context(
+    raw_commands: Vec<Value>,
+    hint: &str,
+    screen: Screen,
+    llm_cfg: &LlmConfig,
+    step_index: usize,
+    focus: Option<&crate::llm::safety::FocusedInputContext>,
+) -> PreparedTurnBatch {
     let mut batch = PreparedTurnBatch::default();
     let mut preview_counter = 0usize;
 
@@ -2332,22 +2401,26 @@ pub(crate) fn apply_command_policy(
                 if !screen.ink && (kind == "computer.ink" || kind.starts_with("annotations.")) {
                     continue;
                 }
-                if acting
-                    && llm_cfg.confirm_dangerous
-                    && let Some((title, detail)) = check_dangerous_with_options(
-                        &cmd,
-                        hint,
-                        !llm_cfg.realtime_game_mode,
-                    )
-                {
+                let danger = if acting && llm_cfg.confirm_dangerous {
+                    check_dangerous_with_options(&cmd, hint, !llm_cfg.realtime_game_mode)
+                } else {
+                    None
+                };
+                if let Some((title, detail)) = danger {
                     batch
                         .notes
                         .push(format!("Dangerous action requires confirmation: {title}"));
                     batch.commands.push(json!({
-                        "type": "computer.confirm",
-                        "title": title,
-                        "detail": detail,
-                        "high_risk": true,
+                        "type": "computer.confirm", "title": title, "detail": detail, "high_risk": true,
+                    }));
+                } else if acting
+                    && let Some(fctx) = focus
+                    && let Some((title, detail)) =
+                        crate::llm::safety::enter_send_confirmation(&cmd, fctx)
+                {
+                    batch.notes.push(format!("Input-box Enter send requires confirmation: {title}"));
+                    batch.commands.push(json!({
+                        "type": "computer.confirm", "title": title, "detail": detail, "high_risk": false,
                     }));
                 }
                 batch.commands.push(cmd);
@@ -2439,6 +2512,8 @@ fn scale_uia_snapshot(
             center_x: (f64::from(el.center_x) / sx).round() as i32,
             center_y: (f64::from(el.center_y) / sy).round() as i32,
             enabled: el.enabled,
+            focused: el.focused,
+            multiline: el.multiline,
         })
         .collect();
     let sensitive_rects = snap
@@ -2468,6 +2543,137 @@ fn is_free_local_preset(preset: &str, base_url: &str) -> bool {
             preset.trim().to_ascii_lowercase().as_str(),
             "ollama" | "lmstudio"
         )
+}
+
+const MAX_REPEAT_ACTION_STREAK: u32 = 6;
+const MAX_REPEAT_LAUNCH_STREAK: u32 = 4;
+const MAX_REFUSED_TURNS: u32 = 3;
+
+#[derive(Default, Debug)]
+struct ActionLoopGuard {
+    last_signature: Option<String>,
+    repeat_streak: u32,
+    last_launch: Option<String>,
+    launch_streak: u32,
+    refused_turns: u32,
+}
+
+fn action_signature(cmd: &Value) -> Option<String> {
+    let kind = cmd["type"].as_str()?;
+    match kind {
+        "computer.click" => {
+            let x = cmd["x"].as_i64().unwrap_or_default() / 8;
+            let y = cmd["y"].as_i64().unwrap_or_default() / 8;
+            Some(format!("click:{x},{y}"))
+        }
+        "computer.scroll" => {
+            let x = cmd["x"].as_i64().unwrap_or_default() / 8;
+            let y = cmd["y"].as_i64().unwrap_or_default() / 8;
+            let dir = cmd["direction"].as_str().unwrap_or("");
+            let amt = cmd["amount"].as_i64().or_else(|| cmd["delta"].as_i64()).unwrap_or(0);
+            Some(format!("scroll:{x},{y}:{dir}:{amt}"))
+        }
+        "computer.open" => {
+            let t = ["target", "path", "url", "name"].iter()
+                .find_map(|k| cmd[k].as_str()).unwrap_or("").trim().to_ascii_lowercase();
+            Some(format!("open:{t}"))
+        }
+        "computer.hotkey" => {
+            let keys: Vec<&str> = cmd["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            Some(format!("hotkey:{}", keys.join("+").to_ascii_lowercase()))
+        }
+        "computer.press" => {
+            let k = cmd["key"].as_str().or_else(|| cmd["character"].as_str()).unwrap_or("");
+            Some(format!("press:{}", k.to_ascii_lowercase()))
+        }
+        "computer.text" => {
+            let t = cmd["text"].as_str().unwrap_or("");
+            let nl = if t.contains('\n') { 'n' } else { 's' };
+            Some(format!("text:{}:{nl}", t.chars().count() / 5))
+        }
+        _ => None,
+    }
+}
+
+impl ActionLoopGuard {
+    fn check_plan(&mut self, commands: &[Value]) -> Option<String> {
+        let launches: Vec<String> = commands.iter()
+            .filter(|c| c["type"].as_str() == Some("computer.open"))
+            .filter_map(action_signature).collect();
+        if launches.len() == 1 && self.last_launch.as_deref() == Some(launches[0].as_str()) {
+            self.launch_streak += 1;
+        } else if launches.len() == 1 {
+            self.launch_streak = 1;
+            self.last_launch = launches.first().cloned();
+        } else {
+            self.launch_streak = 0;
+            self.last_launch = None;
+        }
+        if self.launch_streak >= MAX_REPEAT_LAUNCH_STREAK {
+            return Some(format!("▲ 已拦截重复操作 · 连续 {} 次相同操作", self.launch_streak));
+        }
+        let sigs: Vec<String> = commands.iter()
+            .filter(|c| is_acting_command(c)).filter_map(action_signature).collect();
+        let batch_sig = if sigs.is_empty() { None } else { Some(sigs.join("|")) };
+        if batch_sig.is_some() && batch_sig == self.last_signature {
+            self.repeat_streak += 1;
+        } else {
+            self.repeat_streak = if batch_sig.is_some() { 1 } else { 0 };
+            self.last_signature = batch_sig;
+        }
+        if self.repeat_streak >= MAX_REPEAT_ACTION_STREAK {
+            return Some(format!("▲ 已拦截重复操作 · 连续 {} 次相同操作", self.repeat_streak));
+        }
+        None
+    }
+
+    fn record_outcome(&mut self, had_acting: bool, all_acting_failed: bool) -> bool {
+        if had_acting && all_acting_failed {
+            self.refused_turns += 1;
+        } else {
+            self.refused_turns = 0;
+        }
+        self.refused_turns >= MAX_REFUSED_TURNS
+    }
+}
+
+/// Tracks commands whose execution acknowledgement timed out ("may have sent").
+/// Until a subsequent send-class command is re-confirmed, protection stays armed.
+#[derive(Default, Debug)]
+struct NoAckTracker {
+    may_have_sent: bool,
+}
+
+fn is_send_class_command(cmd: &Value, hint: &str) -> bool {
+    match cmd["type"].as_str().unwrap_or_default() {
+        "computer.press" => {
+            matches!(cmd["key"].as_str().or_else(|| cmd["character"].as_str()).unwrap_or("").trim().to_ascii_lowercase().as_str(), "enter" | "return")
+        }
+        "computer.text" => cmd["text"].as_str().is_some_and(|t| t.contains('\n') || t.contains('\r')),
+        "computer.hotkey" => cmd["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|k| matches!(k.trim().to_ascii_lowercase().as_str(), "enter" | "return")),
+        "computer.click" => {
+            let h = hint.to_ascii_lowercase();
+            h.contains("发送") || h.contains("send")
+        }
+        _ => false,
+    }
+}
+
+impl NoAckTracker {
+    fn record_missing_ack(&mut self) {
+        self.may_have_sent = true;
+    }
+
+    fn consume_confirmation_if_needed(&mut self, commands: &[Value], hint: &str) -> Option<(String, String)> {
+        if !self.may_have_sent || !commands.iter().any(|c| is_send_class_command(c, hint)) {
+            return None;
+        }
+        self.may_have_sent = false;
+        Some((
+            "发送保护：上次发送未收到回执".to_owned(),
+            "上一轮指令执行超时未收到回执（可能已发送）。为避免重复发送，请确认是否再次发送。".to_owned(),
+        ))
+    }
 }
 
 fn should_trip_stale_circuit(stale_acting_streak: u32) -> bool {
@@ -2522,6 +2728,78 @@ fn trim_history(history: &mut Vec<LlmMessage>, max_messages: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_ack_send_requires_reconfirm_next_send_but_not_plain_click() {
+        let mut t = NoAckTracker::default();
+        assert!(t.consume_confirmation_if_needed(&[], "发送").is_none());
+        t.record_missing_ack();
+        // Plain click is not a send-class command: must not trigger, and keeps protection armed.
+        let plain_click = vec![serde_json::json!({"type":"computer.click","x":10,"y":10})];
+        assert!(t.consume_confirmation_if_needed(&plain_click, "点击左侧菜单").is_none());
+        assert!(t.may_have_sent);
+        // Next send-class click requires re-confirmation once.
+        let send_click = vec![serde_json::json!({"type":"computer.click","x":500,"y":700})];
+        let c = t.consume_confirmation_if_needed(&send_click, "点击发送按钮").expect("send after no-ack must confirm");
+        assert!(c.0.contains("未收到回执"));
+        assert!(!t.may_have_sent);
+        assert!(t.consume_confirmation_if_needed(&send_click, "点击发送按钮").is_none());
+        // Enter key also counts as send-class.
+        t.record_missing_ack();
+        let enter = vec![serde_json::json!({"type":"computer.press","key":"enter"})];
+        assert!(t.consume_confirmation_if_needed(&enter, "继续").is_some());
+    }
+
+    #[test]
+    fn action_loop_guard_trips_despite_coordinate_jitter() {
+        let mut g = ActionLoopGuard::default();
+        let click = vec![serde_json::json!({"type":"computer.click","x":101,"y":103})];
+        for i in 1..MAX_REPEAT_ACTION_STREAK {
+            assert!(g.check_plan(&click).is_none(), "must not trip at {i}");
+        }
+        let jittered = vec![serde_json::json!({"type":"computer.click","x":102,"y":102})];
+        let msg = g.check_plan(&jittered).expect("6th identical click must trip");
+        assert!(msg.contains("已拦截重复操作"), "got: {msg}");
+        let other = vec![serde_json::json!({"type":"computer.click","x":400,"y":400})];
+        assert!(g.check_plan(&other).is_none());
+        assert!(g.check_plan(&click).is_none());
+    }
+
+    #[test]
+    fn action_loop_guard_launch_repeat_and_all_refused_streak() {
+        let mut g = ActionLoopGuard::default();
+        let open = vec![serde_json::json!({"type":"computer.open","target":"notepad.exe"})];
+        for _ in 0..(MAX_REPEAT_LAUNCH_STREAK - 1) {
+            assert!(g.check_plan(&open).is_none());
+        }
+        assert!(g.check_plan(&open).is_some(), "repeated launch of same app must trip");
+        let mut g2 = ActionLoopGuard::default();
+        assert!(!g2.record_outcome(true, true));
+        assert!(!g2.record_outcome(true, true));
+        assert!(g2.record_outcome(true, true));
+        let mut g3 = ActionLoopGuard::default();
+        assert!(!g3.record_outcome(true, true));
+        assert!(!g3.record_outcome(true, false), "success resets refused streak");
+        assert!(!g3.record_outcome(true, true));
+    }
+
+    #[test]
+    fn policy_injects_amber_enter_confirm_in_chat_and_exempts_multiline() {
+        use crate::llm::safety::FocusedInputContext;
+        let cfg = LlmConfig {
+            agent_mode: AgentMode::Drive,
+            ..Default::default()
+        };
+        let screen = Screen { width: 1920, height: 1080, ink: true };
+        let chat = FocusedInputContext { control_type: "Edit".into(), name: "聊天".into(), process_name: "chat.exe".into(), multiline: false };
+        let doc = FocusedInputContext { control_type: "Edit".into(), name: "文档".into(), process_name: "notepad.exe".into(), multiline: true };
+        let cmds = vec![serde_json::json!({"type":"computer.press","key":"enter"})];
+        let b1 = apply_command_policy_with_context(cmds.clone(), "继续", screen, &cfg, 1, Some(&chat));
+        let confirm = b1.commands.iter().find(|c| c["type"] == "computer.confirm").expect("chat enter must confirm");
+        assert_eq!(confirm["high_risk"], serde_json::Value::Bool(false), "Enter confirm must use amber normal level");
+        let b2 = apply_command_policy_with_context(cmds, "换行", screen, &cfg, 1, Some(&doc));
+        assert!(!b2.commands.iter().any(|c| c["type"] == "computer.confirm"), "multiline enter must not confirm");
+    }
+
     use super::*;
     use crate::llm::prompt::AgentAction;
 
@@ -2631,6 +2909,8 @@ mod tests {
             window_title: "Notepad".into(),
             process_name: "notepad.exe".into(),
             elements: vec![win_uia::UiElementSummary {
+                focused: false,
+                multiline: false,
                 index: 1,
                 control_type: "Button".into(),
                 name: "Save".into(),

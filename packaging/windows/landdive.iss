@@ -11,16 +11,16 @@
 ;   Pass /S"landdive_signtool=..." to ISCC.exe and uncomment SignTool / SignedUninstaller below:
 ;     1) Azure Trusted Signing (TrustedSigningClient / SignTool + Azure.CodeSigning.Dlib.dll):
 ;        iscc /S"landdive_signtool=signtool.exe sign /v /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib Azure.CodeSigning.Dlib.dll /dmdf metadata.json $f" ^
-;             /DAppVersion=0.16.0 /DNumericVersion=0.16.0.0 packaging\windows\landdive.iss
+;             /DAppVersion=0.17.0 /DNumericVersion=0.17.0.0 packaging\windows\landdive.iss
 ;     2) Standard EV / OV Code Signing Certificate (SignTool.exe):
 ;        iscc /S"landdive_signtool=signtool.exe sign /v /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f cert.pfx /p <password> $f" ^
-;             /DAppVersion=0.16.0 /DNumericVersion=0.16.0.0 packaging\windows\landdive.iss
+;             /DAppVersion=0.17.0 /DNumericVersion=0.17.0.0 packaging\windows\landdive.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.16.0"
+  #define AppVersion "0.17.0"
 #endif
 #ifndef NumericVersion
-  #define NumericVersion "0.16.0.0"
+  #define NumericVersion "0.17.0.0"
 #endif
 #ifndef BinDir
   #define BinDir "..\..\target\release"

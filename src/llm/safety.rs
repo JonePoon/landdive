@@ -210,6 +210,14 @@ pub fn check_dangerous_with_options(
         _ => false,
     };
 
+    if is_trigger && match_personal_data_handover(hint) {
+        let snippet: String = hint.trim().chars().take(120).collect();
+        return Some((
+            "敏感确认：向外部共享个人数据".to_owned(),
+            format!("检测到分享/上传通讯录、位置、照片等个人数据意图：{snippet}"),
+        ));
+    }
+
     if check_semantic_keywords && is_trigger && !hint.trim().is_empty() {
         let lower_hint = hint.to_ascii_lowercase();
         const SENSITIVE_KEYWORDS: &[(&str, &str)] = &[
@@ -254,6 +262,131 @@ pub fn check_dangerous_with_options(
     None
 }
 
+/// Context about the UIA element currently holding keyboard focus, used to decide
+/// whether an Agent-driven Enter is a message send or a harmless document newline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FocusedInputContext {
+    pub control_type: String,
+    pub name: String,
+    pub process_name: String,
+    pub multiline: bool,
+}
+
+/// Extract focused text input context from a UIA snapshot (Edit / ComboBox / Document only).
+pub fn focused_input_from_snapshot(
+    snap: &crate::backend::win_uia::ForegroundUiSnapshot,
+) -> Option<FocusedInputContext> {
+    let el = snap
+        .elements
+        .iter()
+        .find(|el| el.focused && matches!(el.control_type.as_str(), "Edit" | "ComboBox" | "Document"))?;
+    Some(FocusedInputContext {
+        control_type: el.control_type.clone(),
+        name: el.name.clone(),
+        process_name: snap.process_name.clone(),
+        multiline: el.multiline || el.control_type == "Document",
+    })
+}
+
+fn is_enter_key_name(k: &str) -> bool {
+    matches!(k.trim().to_ascii_lowercase().as_str(), "enter" | "return")
+}
+
+/// Drive-mode Enter send confirmation context split:
+/// - Single-line / chat / search input: any Enter (`press`, newline in `text`, `hotkey`) confirms.
+/// - Multi-line document editor: plain Enter/newline is exempt, explicit `Ctrl+Enter` still confirms.
+pub fn enter_send_confirmation(cmd: &Value, focus: &FocusedInputContext) -> Option<(String, String)> {
+    let kind = cmd["type"].as_str().unwrap_or_default();
+    let label_target = if focus.name.trim().is_empty() {
+        focus.control_type.as_str().to_owned()
+    } else {
+        focus.name.trim().to_owned()
+    };
+    let make = |why: &str| {
+        Some((
+            format!("发送确认：{why}"),
+            format!(
+                "当前焦点输入框：{} · 应用：{}\n确认后回车会将输入内容直接发出。",
+                label_target, focus.process_name
+            ),
+        ))
+    };
+    match kind {
+        "computer.hotkey" => {
+            let keys: Vec<String> = cmd["keys"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|k| k.trim().to_ascii_lowercase())
+                .collect();
+            if !keys.iter().any(|k| is_enter_key_name(k)) {
+                return None;
+            }
+            let has_ctrl = keys.iter().any(|k| matches!(k.as_str(), "ctrl" | "control"));
+            if focus.multiline && !has_ctrl {
+                return None;
+            }
+            make(if has_ctrl { "组合键发送" } else { "回车发送消息" })
+        }
+        "computer.press" => {
+            if focus.multiline {
+                return None;
+            }
+            let k = cmd["key"]
+                .as_str()
+                .or_else(|| cmd["character"].as_str())
+                .unwrap_or_default();
+            if is_enter_key_name(k) {
+                make("回车发送消息")
+            } else {
+                None
+            }
+        }
+        "computer.text" => {
+            if focus.multiline {
+                return None;
+            }
+            let t = cmd["text"].as_str().unwrap_or_default();
+            if t.contains('\n') || t.contains('\r') {
+                make("输入含换行并触发发送")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Match attempts to hand over personal data to an external recipient or cloud service
+/// (inspired by upstream `_HANDS_OVER` + `_DATA` rules, implemented without regex).
+/// Local/structured exports (`csv`, `icloud`, local folders) and benign phrases like
+/// `share price` / `shared folder` / `account` alone do NOT trigger.
+pub fn match_personal_data_handover(hint: &str) -> bool {
+    let lower = hint.to_ascii_lowercase();
+    // Exclusions for local/structured/sync-to-iCloud destinations and benign tokens.
+    const EXCLUSIONS: &[&str] = &[
+        "csv", "icloud", "account", ".ics", "pdf", "local disk", "local folder", "hard drive", "recycle bin",
+    ];
+    if EXCLUSIONS.iter().any(|ex| lower.contains(ex)) {
+        return false;
+    }
+    const ACTIONS: &[&str] = &[
+        "share ", "upload", "allow access", "grant access", "send my", "send your", "sync ",
+        "connect ", "共享", "上传", "允许访问", "发送给", "分享",
+    ];
+    if !ACTIONS.iter().any(|a| lower.contains(a)) {
+        return false;
+    }
+    const DATA_NOUNS: &[&str] = &[
+        "contacts", "location", "photos", "files", "documents", "personal info",
+        "phone numbers", "phone number", "email addresses", "email address", "calendar",
+        "calendars", "health data", "address book", "通讯录", "联系人", "位置", "照片",
+        "个人资料", "手机号", "邮箱地址", "日历", "健康数据",
+    ];
+    DATA_NOUNS.iter().any(|d| lower.contains(d))
+}
+
 fn extract_open_executable_basename(target: &str) -> String {
     let trimmed = target.trim();
     let exe_token = if let Some(rest) = trimmed.strip_prefix('"') {
@@ -271,6 +404,71 @@ fn extract_open_executable_basename(target: &str) -> String {
         .to_owned()
 }
 
+/// Normalize Windows shell obfuscation without regex: unicode dashes to `-`,
+/// ComSpec env expansions to `cmd.exe`, strip cmd `^` and PowerShell backtick escapes
+/// plus quote-concatenation quotes, then collapse whitespace.
+pub fn normalize_windows_shell(text: &str) -> String {
+    let mut pre = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' => {
+                pre.push('-');
+            }
+            _ => pre.push(ch.to_ascii_lowercase()),
+        }
+    }
+    let mut expanded = pre
+        .replace("%comspec%", "cmd.exe")
+        .replace("${env:comspec}", "cmd.exe")
+        .replace("$env:comspec", "cmd.exe");
+    expanded.retain(|c| !matches!(c, '^' | '`' | '"' | '\''));
+    expanded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn strip_exe_basename(token: &str) -> String {
+    let base = token.trim().rsplit(['\\', '/']).next().unwrap_or(token.trim());
+    base.strip_suffix(".exe").unwrap_or(base).to_owned()
+}
+
+fn is_powershell_token(tok: &str) -> bool {
+    matches!(strip_exe_basename(tok).as_str(), "powershell" | "pwsh")
+}
+
+fn is_cmd_token(tok: &str) -> bool {
+    strip_exe_basename(tok) == "cmd"
+}
+
+fn match_shell_exec_switches(tokens: &[&str]) -> Option<&'static str> {
+    for (i, tok) in tokens.iter().enumerate() {
+        let end = (i + 17).min(tokens.len());
+        if is_powershell_token(tok) {
+            for t in &tokens[i + 1..end] {
+                if matches!(*t, ";" | "|" | "&") {
+                    break;
+                }
+                if let Some(flag) = t.strip_prefix('-')
+                    && (flag == "e"
+                        || flag == "en"
+                        || flag == "ec"
+                        || (flag.len() >= 3 && "encodedcommand".starts_with(flag)))
+                {
+                    return Some("执行编码的 PowerShell 命令");
+                }
+            }
+        } else if is_cmd_token(tok) {
+            for t in &tokens[i + 1..end] {
+                if matches!(*t, ";" | "|" | "&") {
+                    break;
+                }
+                if matches!(*t, "/c" | "/k") {
+                    return Some("通过 cmd 执行系统命令");
+                }
+            }
+        }
+    }
+    None
+}
+
 fn match_dangerous_shell_text(text: &str) -> Option<&'static str> {
     // Collapse repeated spaces/tabs so `rm  -rf` or `reg   delete` cannot bypass matching.
     let normalized: String = text
@@ -278,6 +476,7 @@ fn match_dangerous_shell_text(text: &str) -> Option<&'static str> {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
+    let deobfuscated = normalize_windows_shell(text);
     const DANGEROUS_SHELL_PATTERNS: &[(&str, &str)] = &[
         ("rm -rf", "递归强制删除文件 (rm -rf)"),
         ("rm -fr", "递归强制删除文件 (rm -fr)"),
@@ -314,9 +513,14 @@ fn match_dangerous_shell_text(text: &str) -> Option<&'static str> {
         ("icacls ", "修改文件系统权限 (icacls)"),
     ];
     for (pat, desc) in DANGEROUS_SHELL_PATTERNS {
-        if normalized.contains(pat) {
+        if normalized.contains(pat) || deobfuscated.contains(pat) {
             return Some(desc);
         }
+    }
+    if let Some(desc) = match_shell_exec_switches(
+        &deobfuscated.split_whitespace().collect::<Vec<_>>(),
+    ) {
+        return Some(desc);
     }
 
     // Token-boundary check for LOLBins and short PowerShell aliases (`iex`, `irm`, `wt`) so
@@ -499,6 +703,94 @@ pub fn build_dry_run_preview(cmd: &Value, step_index: usize) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn personal_data_handover_positives_hit_and_exclusions_do_not() {
+        for pos in [
+            "Share my contacts",
+            "Upload your contacts",
+            "Allow access to your contacts",
+            "connect contacts",
+            "sync photos to external server",
+            "share my location with friend",
+            "上传通讯录给第三方",
+        ] {
+            assert!(match_personal_data_handover(pos), "expected match: {pos}");
+        }
+        for neg in [
+            "share price",
+            "shared folder",
+            "sync photos to iCloud",
+            "export contacts to csv",
+            "check my account balance",
+        ] {
+            assert!(!match_personal_data_handover(neg), "expected NO match: {neg}");
+        }
+        let cmd = serde_json::json!({"type":"computer.click","x":10,"y":10});
+        assert!(check_dangerous(&cmd, "Upload your contacts").is_some());
+        assert!(check_dangerous(&cmd, "sync photos to iCloud").is_none());
+    }
+
+    #[test]
+    fn shell_obfuscation_and_switch_bypass_vectors_all_caught() {
+        let bypasses = [
+            "powershell -w hidden -enc ZQBjAGgAbwA=",
+            "powershell -ec ZQBjAGgAbwA=",
+            "powershell -en ZQBjAGgAbwA=",
+            "powershell -e ZQBjAGgAbwA=",
+            "pwsh -enc ZQBjAGgAbwA=",
+            "pwsh.exe -nop -e ZQBjAGgAbwA=",
+            "powershell.exe -NoP -WindowStyle Hidden -EncodedCommand ZQ==",
+            "powershell –enc ZQBjAGgAbwA=",
+            "%COMSPEC% /c del /f secret.txt",
+            "$env:ComSpec /c whoami",
+            "${env:ComSpec} /c dir",
+            "cmd /e:on /c del /q a.txt",
+            "cmd /d /s /c calc.exe",
+            "cmd.exe /v:on /k echo hi",
+            "po^wershell -enc ZQ==",
+            "pow`ershell -enc ZQ==",
+            "\"po\"\"wershell\" -enc ZQ==",
+            "po\"wer\"shell -w hidden -enc ZQ==",
+            "\"c^m\"d /c whoami",
+        ];
+        for cmd in bypasses {
+            let hit = check_dangerous(&serde_json::json!({"type":"computer.text","text":cmd}), "");
+            assert!(hit.is_some(), "obfuscated shell must be caught: {cmd}");
+        }
+        let benign = [
+            "notepad.exe",
+            "explorer.exe C:/Users/test",
+            "echo encoding is interesting",
+            "powershell -ExecutionPolicy Bypass -File ./build.ps1",
+            "pwsh -NoProfile -Command Get-Date",
+            "cmd /e:on ver",
+        ];
+        for cmd in benign {
+            let hit = check_dangerous(&serde_json::json!({"type":"computer.text","text":cmd}), "");
+            assert!(hit.is_none(), "benign command must NOT be flagged: {cmd}");
+        }
+    }
+
+    #[test]
+    fn enter_confirmation_respects_focused_input_type() {
+        use serde_json::json;
+        let single_chat = FocusedInputContext {
+            control_type: "Edit".into(), name: "消息".into(),
+            process_name: "WeChat.exe".into(), multiline: false,
+        };
+        let multiline_doc = FocusedInputContext {
+            control_type: "Edit".into(), name: "正文".into(),
+            process_name: "notepad.exe".into(), multiline: true,
+        };
+        assert!(enter_send_confirmation(&json!({"type":"computer.press","key":"enter"}), &single_chat).is_some());
+        assert!(enter_send_confirmation(&json!({"type":"computer.text","text":"你好\n"}), &single_chat).is_some());
+        assert!(enter_send_confirmation(&json!({"type":"computer.hotkey","keys":["enter"]}), &single_chat).is_some());
+        assert!(enter_send_confirmation(&json!({"type":"computer.text","text":"你好"}), &single_chat).is_none());
+        assert!(enter_send_confirmation(&json!({"type":"computer.press","key":"enter"}), &multiline_doc).is_none());
+        assert!(enter_send_confirmation(&json!({"type":"computer.text","text":"第二段\n"}), &multiline_doc).is_none());
+        assert!(enter_send_confirmation(&json!({"type":"computer.hotkey","keys":["ctrl","enter"]}), &multiline_doc).is_some());
+    }
+
     use super::*;
     use crate::ink::Ink;
     use serde_json::json;

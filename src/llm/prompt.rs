@@ -271,6 +271,9 @@ pub fn append_task_memory_context(base_context: &str, memory_block: Option<&str>
 /// Parse an LLM response into an [`AgentTurn`], tolerating `<think>` blocks, markdown code fences,
 /// extra prose around JSON, common action aliases, and plain-text fallback replies.
 pub fn parse_agent_turn(raw: &str) -> Result<AgentTurn> {
+    if has_unclosed_think(raw) {
+        bail!("Model output contained an unclosed <think> block; discarded draft reasoning without executing commands (re-plan and output a complete JSON action object)");
+    }
     let (extracted_think, stripped) = strip_think_tags(raw);
     let trimmed = stripped.trim();
     if trimmed.is_empty() {
@@ -329,6 +332,18 @@ fn looks_like_truncated_json(text: &str) -> bool {
     false
 }
 
+/// True when the last `<think>` tag has no matching `</think>` after it.
+pub(crate) fn has_unclosed_think(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    let last_open = lower.rfind("<think>");
+    let last_close = lower.rfind("</think>");
+    match (last_open, last_close) {
+        (Some(o), Some(c)) => o > c,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn strip_think_tags(raw: &str) -> (String, String) {
     let mut thinks = Vec::new();
     let mut out = String::with_capacity(raw.len());
@@ -350,18 +365,12 @@ pub(crate) fn strip_think_tags(raw: &str) -> (String, String) {
             }
             rest = &after_open[close_idx + "</think>".len()..];
         } else {
-            // Unclosed <think>: if a JSON block starts later, rescue it.
-            if let Some(brace_idx) = after_open.find('{') {
-                let chunk = after_open[..brace_idx].trim();
-                if !chunk.is_empty() {
-                    thinks.push(chunk.to_owned());
-                }
-                out.push_str(&after_open[brace_idx..]);
-            } else {
-                let chunk = after_open.trim();
-                if !chunk.is_empty() {
-                    thinks.push(chunk.to_owned());
-                }
+            // Unclosed <think>: NEVER rescue JSON from an unfinished draft block.
+            // Record reasoning only and leave `out` without any draft commands so
+            // parse_agent_turn rejects the turn for re-planning.
+            let chunk = after_open.trim();
+            if !chunk.is_empty() {
+                thinks.push(chunk.to_owned());
             }
             break;
         }
@@ -1738,6 +1747,16 @@ fn make_click_at_physical(x: i32, y: i32, button: &str, count: u8, screen: Scree
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unclosed_think_never_executes_draft_json_and_closed_think_still_parses() {
+        let bad = "<think> 计划 {\"actions\":[{\"type\":\"computer.click\",\"x\":10,\"y\":20}],\"done\":false}";
+        assert!(parse_agent_turn(bad).is_err(), "unclosed think draft must be rejected");
+        assert_eq!(strip_think_tags(bad).1.trim(), "", "no draft JSON should be rescued");
+        let good = "<think>让我分析一下当前界面</think>\n{\"actions\":[],\"done\":true,\"summary\":\"完成\"}";
+        let parsed = parse_agent_turn(good).expect("closed think + valid JSON must parse");
+        assert!(parsed.done);
+    }
+
     use super::*;
     use crate::ink::Ink;
 
@@ -2002,6 +2021,8 @@ Here is the next step:
             process_name: "demo.exe".into(),
             elements: vec![
                 UiElementSummary {
+                    focused: false,
+                    multiline: false,
                     index: 1,
                     control_type: "Button".into(),
                     name: "保存".into(),
@@ -2014,6 +2035,8 @@ Here is the next step:
                     enabled: true,
                 },
                 UiElementSummary {
+                    focused: false,
+                    multiline: false,
                     index: 2,
                     control_type: "Edit".into(),
                     name: "搜索框".into(),
@@ -2026,6 +2049,8 @@ Here is the next step:
                     enabled: true,
                 },
                 UiElementSummary {
+                    focused: false,
+                    multiline: false,
                     index: 3,
                     control_type: "Button".into(),
                     name: "Settings".into(),
@@ -2215,6 +2240,8 @@ Here is the next step:
             window_title: "Settings".into(),
             process_name: "app.exe".into(),
             elements: vec![UiElementSummary {
+                    focused: false,
+                    multiline: false,
                 index: 1,
                 control_type: "Button".into(),
                 name: "关闭".into(),

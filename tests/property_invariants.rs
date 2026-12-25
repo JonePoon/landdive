@@ -288,7 +288,7 @@ fn property_protocol_switch_from_skydive_always_restores_valid_config() {
 #[test]
 fn property_uia_format_for_prompt_utf8_safe_and_bounded() {
     let elements = (1..=200)
-        .map(|i| UiElementSummary {
+        .map(|i| UiElementSummary { focused: false, multiline: false, 
             index: i,
             control_type: "Button".into(),
             name: format!("超长中文按钮名称🚀✨测试数据_{i}_重复内容重复内容重复内容"),
@@ -379,7 +379,7 @@ fn property_uia_element_action_resolves_exact_center_or_errors_cleanly() {
     let snap = ForegroundUiSnapshot {
         window_title: "记事本".into(),
         process_name: "notepad.exe".into(),
-        elements: vec![UiElementSummary {
+        elements: vec![UiElementSummary { focused: false, multiline: false, 
             index: 3,
             control_type: "Button".into(),
             name: "保存".into(),

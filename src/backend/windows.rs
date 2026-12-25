@@ -203,6 +203,13 @@ impl Windows {
         Ok(())
     }
 
+    pub(crate) fn has_holds(&self) -> bool {
+        !self.buttons.is_empty()
+            || !self.held_keys.is_empty()
+            || !self.pending_keys.is_empty()
+            || !self.modifiers.is_empty()
+    }
+
     async fn release_pending_keys(&mut self) -> Result<()> {
         if !self.pending_keys.is_empty() {
             let keys: Vec<EnigoKey> = self.pending_keys.drain(..).rev().collect();
@@ -1231,15 +1238,31 @@ pub(crate) fn resolve_named_hotkey(name: &str) -> Option<(&'static str, &'static
     }
 }
 
-/// Encode text into per-character UTF-16 code-unit batches so surrogate pairs
-/// (such as Emoji) are always dispatched atomically together.
+/// Encode text into grapheme-cluster-preserving UTF-16 batches of at most 20
+/// code units. Splits only on extended grapheme boundaries so ZWJ emoji families,
+/// combining marks, variation selectors and regional-indicator flags never split.
 #[cfg(any(windows, test))]
 fn utf16_char_batches(text: &str) -> Vec<Vec<u16>> {
-    let mut batches = Vec::new();
-    let mut buf = [0u16; 2];
-    for ch in text.chars() {
-        let encoded = ch.encode_utf16(&mut buf);
-        batches.push(encoded.to_vec());
+    use unicode_segmentation::UnicodeSegmentation;
+    const MAX_UTF16_UNITS: usize = 20;
+    let mut batches: Vec<Vec<u16>> = Vec::new();
+    let mut current: Vec<u16> = Vec::new();
+    for grapheme in text.graphemes(true) {
+        let enc: Vec<u16> = grapheme.encode_utf16().collect();
+        if enc.len() > MAX_UTF16_UNITS {
+            if !current.is_empty() {
+                batches.push(std::mem::take(&mut current));
+            }
+            batches.push(enc);
+        } else {
+            if current.len() + enc.len() > MAX_UTF16_UNITS && !current.is_empty() {
+                batches.push(std::mem::take(&mut current));
+            }
+            current.extend_from_slice(&enc);
+        }
+    }
+    if !current.is_empty() {
+        batches.push(current);
     }
     batches
 }
@@ -1974,13 +1997,24 @@ mod tests {
         );
         assert_eq!(resolve_named_hotkey("unknown"), None);
 
+        // 5 UTF-16 units fit into one <=20-unit SendInput batch atomically.
         let batches = utf16_char_batches("你好！🚀");
-        assert_eq!(batches.len(), 4);
-        assert_eq!(batches[0], vec!['你' as u16]);
-        assert_eq!(batches[1], vec!['好' as u16]);
-        assert_eq!(batches[2], vec!['！' as u16]);
-        // Rocket emoji U+1F680 encodes as UTF-16 surrogate pair [0xD83D, 0xDE80].
-        assert_eq!(batches[3], vec![0xD83D, 0xDE80]);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0], vec!['你' as u16, '好' as u16, '！' as u16, 0xD83D, 0xDE80]);
+
+        // ZWJ family emoji, combining accent and flag must never split across batches.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let flag = "\u{1F1E8}\u{1F1F3}";
+        let accented = "e\u{301}";
+        let long = format!("{family}{flag}{accented}-中文测试内容-{}", "a".repeat(60));
+        let long_batches = utf16_char_batches(&long);
+        assert!(long_batches.iter().all(|b| b.len() <= 20), "each batch <= 20 UTF-16 units");
+        let joined: Vec<u16> = long_batches.concat();
+        let decoded = String::from_utf16(&joined).unwrap();
+        assert_eq!(decoded, long, "round-trip text identical");
+        let cluster_batches = utf16_char_batches(family);
+        assert_eq!(cluster_batches.len(), 1, "single ZWJ family cluster stays in one batch");
+        assert_eq!(utf16_char_batches(accented), vec![accented.encode_utf16().collect::<Vec<u16>>()]);
     }
 
     #[tokio::test]

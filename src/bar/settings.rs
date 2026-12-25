@@ -99,7 +99,7 @@ impl BarApp {
         let center_pos = ctx.input(|i| {
             let vp = i.viewport();
             vp.monitor_size
-                .map(|ms| centered_full_settings_pos(ms))
+                .map(centered_full_settings_pos)
                 .or(saved_pos)
         });
         self.full_settings = Some(FullSettingsRestore {

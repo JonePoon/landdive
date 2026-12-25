@@ -9,7 +9,7 @@
 
 **摆脱单一闭源生态绑定 · 单一 Rust 原生 EXE · 深度适配微软 Windows 10 / 11**
 
-[![Version](https://img.shields.io/badge/Version-v0.16.0-0EA5E9?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v0.17.0-0EA5E9?style=flat-square)](CHANGELOG.md)
 [![Release](https://img.shields.io/github/v/release/JonePoon/landdive?color=0284C7&style=flat-square)](https://github.com/JonePoon/landdive/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows)](https://github.com/JonePoon/landdive/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-F97316?style=flat-square&logo=rust)](Cargo.toml)
@@ -34,7 +34,7 @@
 
 社区里有两个同名的 Freefall 项目，但各有局限：
 
-| 特性对比 | 原版 `colonelpanic8/freefall` | `walidboulanouar/freefall` | **本项目 `Landdive (LDive)` (v0.16.0)** |
+| 特性对比 | 原版 `colonelpanic8/freefall` | `walidboulanouar/freefall` | **本项目 `Landdive (LDive)` (v0.17.0)** |
 |---|---|---|---|
 | **支持的大模型** | 仅限 OpenAI Skydive（需 ChatGPT 账号） | 多模型（OpenAI / Claude / Gemini / Ollama 等） | **全模型原生支持（15 个一键预设 + 三协议原生 Tool Calling & 全协议 SSE 流式）+ 自动重试与费用熔断** |
 | **Windows GUI 悬浮条** | 原生 Rust 透明悬浮条 | 仅 macOS 有 Swift App，Windows 为无头 CLI 预览 | **全中文原生透明悬浮条 + Visual Skills 技能库 + `Alt+Shift+Space` 全局呼出 + DPAPI 加密 + 托盘/开机自启** |
@@ -66,7 +66,7 @@
 
 ## 四级分拆提准架构（小模型也能 95%+ 精准操控）
 
-普通多模态模型操作桌面失败，大多是因为把“拆解步骤 + 猜像素坐标 + 记快捷键”全压在一次推理里。Landdive v0.16.0 采用**四级分拆协同**：
+普通多模态模型操作桌面失败，大多是因为把“拆解步骤 + 猜像素坐标 + 记快捷键”全压在一次推理里。Landdive v0.17.0 采用**四级分拆协同**：
 
 1. **Level 1 · 零模型瞬间命令（1ms / 0 费用）**：对“打开记事本/设置/下载/QQ/微信”“向下滚”“复制/粘贴/保存/切窗口/截图”“清空画布”等高频单一指令本地 1ms 直达，不发截图、不花 Token；复合多步骤指令自动交回大模型。
 2. **Level 2 · Win32 UIA `#N` 控件编号直点（0ms 定位）**：前台 UIA 控件树自动编号，模型直接返回 `click_element(#3)` / `type_element(#5, "文本")` 命中精确物理像素中心，无需硬猜坐标，且严格跳过密码框及其子树。
@@ -129,8 +129,8 @@ flowchart LR
 
 从 [**GitHub Releases**](https://github.com/JonePoon/landdive/releases/latest) 获取 Windows x64 发行版（全部附带 `SHA256SUMS` 校验清单）：
 
-- **标准安装包（推荐，支持开机自启与一键静默自更新）**：下载 `Landdive-0.16.0-x86_64-setup.exe` 双击完成向导安装（默认当前用户目录，无需管理员提权）。
-- **便携免安装版**：下载 `Landdive-v0.16.0-windows-x86_64.zip`，解压后直接**双击 `landdive.exe`** 启动桌面透明悬浮条（无黑框控制台，零 Python 依赖）。
+- **标准安装包（推荐，支持开机自启与一键静默自更新）**：下载 `Landdive-0.17.0-x86_64-setup.exe` 双击完成向导安装（默认当前用户目录，无需管理员提权）。
+- **便携免安装版**：下载 `Landdive-v0.17.0-windows-x86_64.zip`，解压后直接**双击 `landdive.exe`** 启动桌面透明悬浮条（无黑框控制台，零 Python 依赖）。
 
 首次启动后：
 
@@ -323,8 +323,8 @@ cargo test --test property_invariants
 # 3. 严格静态检查
 cargo clippy --bin landdive --lib --tests -- -D warnings
 
-# 4. 可选：使用 Inno Setup 6 编译 Windows 安装包（产出 dist\Landdive-0.16.0-x86_64-setup.exe）
-iscc /DAppVersion=0.16.0 /DNumericVersion=0.16.0.0 /DBinDir=..\..\target\release /DOutputDir=..\..\dist packaging\windows\landdive.iss
+# 4. 可选：使用 Inno Setup 6 编译 Windows 安装包（产出 dist\Landdive-0.17.0-x86_64-setup.exe）
+iscc /DAppVersion=0.17.0 /DNumericVersion=0.17.0.0 /DBinDir=..\..\target\release /DOutputDir=..\..\dist packaging\windows\landdive.iss
 
 # 5. 重新生成 README 演示动画 GIF（需 Python 3.11+ 与 Pillow）
 python scripts\generate-demos.py

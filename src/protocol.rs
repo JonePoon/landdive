@@ -98,13 +98,20 @@ impl Screen {
                 "Linux desktop. Use Ctrl for app shortcuts such as copy, paste and new tab. The cmd key is the Super key and triggers window manager shortcuts only, for example switching workspaces. To open an installed application, use hotkey spotlight to open the app launcher, type the application name with text, then press enter. Check the screen for the resulting window"
             }
             Mode::Windows => {
-                "Windows desktop. Use Ctrl for app shortcuts such as copy, paste, select all and new tab, and Alt+F4 to close windows. The cmd key is the Windows key and opens Start or triggers Windows shortcuts such as Win+D. To open an installed application, use hotkey spotlight to open Start search, type the application name with text, then press enter. Check the screen for the resulting window"
+                "Windows desktop (this device is Windows, not a Mac). Use Ctrl for app shortcuts such as copy, paste, select all and new tab, and Alt+F4 to close windows. The cmd key is the Windows key and opens Start or triggers Windows shortcuts such as Win+D. To open an installed application, use hotkey spotlight to open Start search, type the application name with text, then press enter. Check the screen for the resulting window"
             }
             Mode::Sandbox => "Linux desktop",
         };
         let (w, h) = (self.width, self.height);
+        // Touch devices have no macOS menu bar; Windows desktops do not either, but carry
+        // their own platform profile instead of a stale "macos" claim (upstream 9615ff2).
+        let menu_bar_note = if opts.mode == Mode::Windows {
+            ""
+        } else {
+            " There is no macOS menu bar."
+        };
         let mut context = format!(
-            "You are controlling a {w}x{h} {platform}. Click coordinates are in image pixels (0..{w}, 0..{h}). There is no macOS menu bar. When the task is complete, wait for further instructions. Use hangup only when asked to end the session."
+            "You are controlling a {w}x{h} {platform}. Click coordinates are in image pixels (0..{w}, 0..{h}).{menu_bar_note} When the task is complete, wait for further instructions. Use hangup only when asked to end the session."
         );
         let directed = opts.planner_enabled();
         if directed {
@@ -143,12 +150,22 @@ impl Screen {
             context.push_str("\nHyprland shortcuts for this computer. Prefer a matching shortcut over launching an app or using menus. Hold cmd for Super, option for Alt, and any other listed modifiers, press the lowercase key once, then release. Use these labels only as a reference.\n");
             context.push_str(bindings);
         }
+        let device_platform = if opts.mode == Mode::Windows {
+            "windows"
+        } else {
+            "macos"
+        };
         let mut computer = json!({
-            "platform": "macos",
+            "platform": device_platform,
             "command_extensions": ["hangup"],
             "reasoning_effort": opts.reasoning_effort(),
             "timing": {"sleep_mode":"relative","client_monotonic":true,"client_action_freshness":true},
         });
+        if opts.mode == Mode::Windows {
+            computer["keyboard"] = json!({
+                "keys": ["f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12"],
+            });
+        }
         if self.ink {
             computer["drawing"] = json!({"supported":["ink","annotations.clear"]});
             let text_only = opts.ios_text_only();
@@ -1704,6 +1721,28 @@ mod tests {
                 && win_ctx.contains("hotkey spotlight")
                 && win_ctx.contains("Start search")
         );
+    }
+
+    #[test]
+    fn platform_profile_matches_device_instructions() {
+        let screen = Screen {
+            width: 1920,
+            height: 1080,
+            ink: true,
+        };
+        let windows = Options::parse_from(["freefall", "--mode", "windows"]);
+        let win = screen.session(&windows);
+        assert_eq!(win["computer"]["platform"], "windows");
+        assert_eq!(win["computer"]["keyboard"]["keys"][0], "f1");
+        assert_eq!(win["computer"]["keyboard"]["keys"][11], "f12");
+        let win_ctx = win["context"].as_str().unwrap();
+        assert!(win_ctx.contains("this device is Windows, not a Mac"));
+        assert!(!win_ctx.contains("no macOS menu bar"));
+
+        let linux = Options::parse_from(["freefall", "--mode", "linux"]);
+        let lin = screen.session(&linux);
+        assert_eq!(lin["computer"]["platform"], "macos");
+        assert!(lin["computer"].get("keyboard").is_none());
     }
 
     #[test]
