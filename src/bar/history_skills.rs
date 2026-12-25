@@ -1,5 +1,6 @@
 //! 模块化拆分的「任务历史」与「Visual Skills 技能库」抽屉 UI 及状态操作。
 
+use super::widgets::license_lock_badge;
 use super::*;
 
 const SKILLS_HEIGHT: f32 = 260.0;
@@ -548,6 +549,10 @@ impl BarApp {
         }
         let p = self.palette;
         let locked_mode = self.state.enterprise_policy.force_agent_mode;
+        let skills_locked = !evaluate_license(Some(&self.state.settings.license_key))
+            .entitlements
+            .visual_skills;
+        let mut upgrade_clicked = false;
         let mut refresh_clicked = false;
         let mut save_draft_clicked = false;
         let mut run_skill: Option<VisualSkill> = None;
@@ -578,6 +583,9 @@ impl BarApp {
                         format!("技能库（匹配 {} / {total_count} 项）", filtered_indices.len())
                     };
                     ui.label(RichText::new(count_text).size(11.5).color(p.muted));
+                    if skills_locked && license_lock_badge(ui, &p) {
+                        upgrade_clicked = true;
+                    }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -927,6 +935,10 @@ impl BarApp {
 
         if refresh_clicked {
             self.state.refresh_skills();
+        }
+        if upgrade_clicked {
+            self.state.settings.tab = SettingsTab::Account;
+            self.open_full_settings(ctx);
         }
         if save_draft_clicked {
             let _ = self.state.create_skill_from_draft();

@@ -68,6 +68,7 @@ mod history_skills;
 mod hotkey;
 mod planner;
 mod settings;
+mod widgets;
 #[cfg(any(windows, test))]
 mod windows_drag;
 #[cfg(target_os = "linux")]
@@ -4837,6 +4838,7 @@ struct BarApp {
     last_tray_state: Option<TrayState>,
     keep_on_top: Option<bool>,
     quitting: bool,
+    full_settings: Option<settings::FullSettingsRestore>,
     requested_size: Vec2,
     requested_at: Instant,
     resize_retries: u8,
@@ -4905,6 +4907,7 @@ impl BarApp {
             tray,
             last_tray_state: Some(initial_tray),
             quitting: false,
+            full_settings: None,
             requested_size: Vec2::new(initial_width, BAR_HEIGHT_INITIAL),
             requested_at: Instant::now(),
             resize_retries: 0,
@@ -5378,8 +5381,8 @@ impl BarApp {
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new("Y 允许 · N 拒绝 · 双按 Esc 急停")
-                                .size(10.5)
+                            RichText::new("需人工确认后才会执行")
+                                .size(11.0)
                                 .color(p.muted),
                         );
                     });
@@ -5398,29 +5401,34 @@ impl BarApp {
                         let allow = action_button(
                             ui,
                             &p,
-                            "允许执行 (Y)",
+                            "允许 (Alt+Y)",
                             p.primary_tint(),
                             true,
                             ButtonSpec::ACTION,
                         )
-                        .on_hover_text("允许执行本次操作（快捷键 Y 或 Alt+A）");
+                        .on_hover_text("允许执行本次操作（聚焦悬浮条时可按 Alt+A / Alt+Y）");
                         if allow.clicked() {
                             decision = Some(true);
                         }
                         let deny = action_button(
                             ui,
                             &p,
-                            "拒绝拦截 (N)",
+                            "拒绝 (Alt+N)",
                             p.danger_tint(),
                             true,
                             ButtonSpec::ACTION,
                         )
-                        .on_hover_text("拒绝并拦截本次操作（快捷键 N 或 Alt+D）");
+                        .on_hover_text("拒绝并拦截本次操作（聚焦悬浮条时可按 Alt+D / Alt+N）");
                         if deny.clicked() {
                             decision = Some(false);
                         }
                     });
                 });
+                ui.label(
+                    RichText::new("悬浮条聚焦时可用 Alt+Y/N，未输入文字时也可按 Y/N；双按 Esc 随时全局急停")
+                        .size(12.0)
+                        .color(p.muted),
+                );
             });
         if let Some(approved) = decision
             && let Some(action) = self.state.respond_confirm(approved)
@@ -6327,8 +6335,8 @@ impl BarApp {
                     format!("模式: {}", active_llm.agent_mode.short_label())
                 };
                 let mode_tint = match active_llm.agent_mode {
-                    AgentMode::Drive => p.accent_tint(),
-                    AgentMode::Guide => p.ok_tint(),
+                    AgentMode::Drive => p.ok_tint(),
+                    AgentMode::Guide => p.primary_tint(),
                     AgentMode::DryRun => p.warning_tint(),
                 };
                 let mode_hover = if let Some(locked) = locked_mode {
@@ -9843,7 +9851,7 @@ fn format_memory_bytes(bytes: u64) -> String {
 }
 
 #[derive(Clone, Copy)]
-struct Palette {
+pub(crate) struct Palette {
     dark: bool,
     panel: Color32,
     surface: Color32,
@@ -9853,6 +9861,7 @@ struct Palette {
     muted: Color32,
     faint: Color32,
     primary: Color32,
+    solid_primary: Color32,
     on_primary: Color32,
     accent: Color32,
     accent_bg: Color32,
@@ -9877,6 +9886,7 @@ impl Palette {
         muted: Color32::from_rgb(88, 104, 130),
         faint: Color32::from_rgb(157, 170, 190),
         primary: Color32::from_rgb(14, 126, 235),
+        solid_primary: Color32::from_rgb(11, 106, 203),
         on_primary: Color32::WHITE,
         accent: Color32::from_rgb(10, 108, 208),
         accent_bg: Color32::from_rgb(221, 237, 255),
@@ -9899,7 +9909,8 @@ impl Palette {
         text: Color32::from_rgb(236, 241, 249),
         muted: Color32::from_rgb(150, 164, 186),
         faint: Color32::from_rgb(92, 105, 127),
-        primary: Color32::from_rgb(16, 138, 150),
+        primary: Color32::from_rgb(14, 165, 233),
+        solid_primary: Color32::from_rgb(3, 105, 161),
         on_primary: Color32::WHITE,
         accent: Color32::from_rgb(64, 220, 240),
         accent_bg: Color32::from_rgb(16, 56, 62),
@@ -9921,7 +9932,7 @@ impl Palette {
     }
 
     fn primary_tint(&self) -> Tint {
-        Tint::solid(self.primary, self.on_primary)
+        Tint::solid(self.solid_primary, self.on_primary)
     }
 
     fn danger_tint(&self) -> Tint {
@@ -9998,7 +10009,7 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 #[derive(Clone, Copy)]
-struct Tint {
+pub(crate) struct Tint {
     fill: Color32,
     stroke: Color32,
     text: Color32,
@@ -10873,12 +10884,15 @@ impl eframe::App for BarApp {
         }
 
         let expanded = self.state.expanded;
+        let full_settings_open = self.full_settings.is_some();
         // The window is transparent; the rounded panel is the only visible surface.
         let panel_frame = Frame::new()
             .fill(p.panel)
             .stroke(Stroke::new(1.0, p.border))
             .corner_radius(CornerRadius::same(PANEL_RADIUS))
-            .inner_margin(if expanded {
+            .inner_margin(if full_settings_open {
+                Margin::symmetric(14, 10)
+            } else if expanded {
                 Margin::symmetric(16, 12)
             } else {
                 Margin::symmetric(10, 8)
@@ -10892,7 +10906,9 @@ impl eframe::App for BarApp {
                 // nested scope or the bar could never shrink.
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                    if expanded {
+                    if full_settings_open {
+                        self.full_settings_ui(ui, &ctx, now);
+                    } else if expanded {
                         self.expanded_ui(ui, &ctx, now);
                     } else {
                         self.collapsed_ui(ui, &ctx, now);
@@ -10921,7 +10937,11 @@ impl eframe::App for BarApp {
         } else {
             BAR_WIDTH_COMPACT
         };
-        self.fit_size(&ctx, width, content_height + chrome_height);
+        if self.full_settings.is_some() {
+            self.fit_size(&ctx, settings::FULL_SETTINGS_WIDTH, settings::FULL_SETTINGS_HEIGHT);
+        } else {
+            self.fit_size(&ctx, width, content_height + chrome_height);
+        }
         self.sync_tray();
     }
 
@@ -15546,6 +15566,60 @@ mod tests {
             .expect("save disabled task_memory");
         state.apply_saved_config(&disabled);
         assert!(!state.base_opts.task_memory_enabled());
+        Ok(())
+    }
+
+    #[test]
+    fn full_settings_restores_exact_bar_expansion_pane_and_position() -> Result<()> {
+        let ctx = egui::Context::default();
+        let opts = Options::parse_from([
+            "landdive",
+            "--bar",
+            "--mode",
+            "windows",
+            "--provider",
+            "qwen",
+        ]);
+        let (mut app, _rx) = test_bar_app(&ctx, opts);
+        configure_visuals(&ctx, &app.palette);
+
+        // Case 1: previously expanded with inline Settings drawer open.
+        app.state.expanded = true;
+        app.state.pane = Some(BarPane::Settings);
+        app.state.settings.tab = SettingsTab::Planner;
+        app.open_full_settings(&ctx);
+        assert!(app.full_settings.is_some());
+        assert_eq!(app.state.pane, None, "inline settings hidden while full open");
+
+        let now = Instant::now();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(settings::FULL_SETTINGS_WIDTH, settings::FULL_SETTINGS_HEIGHT),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                app.full_settings_ui(ui, &ctx, now);
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(app.state.settings.tab, SettingsTab::Planner);
+        assert!(app.full_settings.is_some());
+
+        app.close_full_settings(&ctx);
+        assert!(app.full_settings.is_none());
+        assert!(app.state.expanded, "previously expanded bar stays expanded");
+        assert_eq!(app.state.pane, Some(BarPane::Settings));
+
+        // Case 2: previously collapsed pill -> restores collapsed (340x48 logic).
+        app.state.expanded = false;
+        app.state.pane = None;
+        app.open_full_settings(&ctx);
+        app.close_full_settings(&ctx);
+        assert!(!app.state.expanded, "previously collapsed bar stays collapsed");
+        assert_eq!(app.state.pane, None);
         Ok(())
     }
 
