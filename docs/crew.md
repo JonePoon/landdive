@@ -218,3 +218,21 @@ Crew CLI 与 MCP 在构造 `extra_dirs` 时还会显式合并 `default_crew_skil
 3. **急停停子进程树、不动外部进程**：`stop()` 取消根令牌并终止 Crew 自己派生的命令子进程树；同时护栏禁止编排器调用 `taskkill` 强杀外部进程。
 4. **敏感文件禁读**：`is_sensitive_file_path` 拦截私钥、凭据、`.env` 等敏感文件读取；API Key 不进入事件流、MCP 返回或审计日志。
 5. **权限最小化**：默认 6 个角色中只有 `builder` 拥有 `write_files` 权限；任何 bot 写入都必须持有对应文件的 `FileLockTable` 写锁且位于任务 `write_scope` 内。
+
+## 10. 设置窗口「工程团队」面板与桌面会话实时控制（GUI）
+
+在原生悬浮条（`landdive --bar`）打开完整设置窗口（920×520），左侧导航「模型与规划」组新增第 3 项 **工程团队**：
+
+1. **桌面会话实时控制（Skydive 式）**：
+   - 动作速度档位 `Deliberate / Balanced / Fast` 与模型推理速度解耦，切换后无需重连会话立即下发 `ControlCommand::SetActionSpeed`。
+   - 提供「暂停」「继续」「停止当前任务（保持连接）」按钮，直接驱动当前桌面 Agent 会话（内部对应 `ControlCommand::Pause` / `Resume` / `StopGoal`）。
+   - 「用户键鼠优先」开关对应 `physical_input_priority`：开启时 Windows 低级钩子监听非注入（非 agent 合成）的物理键盘/鼠标活动，用户移动鼠标或按键即可让 Agent 暂停派发输入动作，用户停下后自动恢复（新开桌面会话生效）。
+   - 全局双按 `Esc` 急停与单击 `Esc` 透传语义保持不变。
+2. **多机器人工程团队**：配置 workspace、额外 `SKILL.md` 技能目录（默认预填已安装的 `mstack` / `pstack` 包目录）、可选模型覆盖与工程目标，一键启动 6 机器人团队；支持运行中「暂停 / 继续 / 急停 Crew / 刷新状态」、离线「扫描技能」预览。
+3. **实时对话与进度**：直接在面板输入中文或英文纠偏指令（也支持 `@builder ...` / `@审查 ...` 定向发给指定机器人、`暂停` / `继续` / `进度`）实时调整工程团队方向；状态区每 0.5 秒自动刷新，严格区分 `Completed`（绿色，全部通过）与 `CompletedWithIssues`（琥珀色提示「完成但有待补验/未通过项」）。
+
+## 11. 更新日志（v0.17.0 本次增量）
+
+- 新增 `src/crew/` 多机器人工程编排器（6 个默认角色、任务 DAG、`SKILL.md` 标准技能加载、可写范围文件锁、越界哈希检测、编排器亲自跑脚本验收、独立 reviewer 审查、`Unverified`/`NotVerified` 绝不判通过、实时插话转向与暂停/继续/急停）。
+- 桌面会话新增物理用户键鼠优先让权（`WH_MOUSE_LL` + `WH_KEYBOARD_LL` 过滤注入输入）、非破坏性 `Pause`/`Resume`/`StopGoal` 与解耦的 `ActionSpeed` 动作速度档位。
+- MCP Server 扩展为 13 工具（新增 `crew_start` / `crew_status` / `crew_steer` / `crew_control` / `crew_skills`）；CLI 新增 `landdive crew` 实时对话控制台与 `landdive crew skills` 离线技能列表。

@@ -126,8 +126,17 @@ fn discover_real_local_skill_packs() {
     let ws = tempfile::tempdir().unwrap();
     let lib = SkillLibrary::discover(ws.path(), &[], true);
 
-    let gov_dir = Path::new("C:/Users/Jeremypoon/.config/alma/skills/poteto-engineering-governance");
-    if gov_dir.exists() {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+
+    let gov_dir = home.as_ref().map(|h| {
+        h.join(".config")
+            .join("alma")
+            .join("skills")
+            .join("poteto-engineering-governance")
+    });
+    if gov_dir.as_ref().is_some_and(|d| d.exists()) {
         assert!(
             lib.get("poteto-engineering-governance").is_some(),
             "should discover poteto-engineering-governance"
@@ -139,14 +148,26 @@ fn discover_real_local_skill_packs() {
         assert!(parsed.is_object() || parsed.is_array());
     }
 
-    let mstack_dir = Path::new("C:/Users/Jeremypoon/.config/landdive/skill-packs/mstack/skills");
-    if mstack_dir.is_dir() {
+    let mstack_dir = home.as_ref().map(|h| {
+        h.join(".config")
+            .join("landdive")
+            .join("skill-packs")
+            .join("mstack")
+            .join("skills")
+    });
+    if mstack_dir.as_ref().is_some_and(|d| d.is_dir()) {
         assert!(lib.get("think").is_some(), "mstack think skill should load");
         assert!(lib.get("verify").is_some(), "mstack verify skill should load");
     }
 
-    let pstack_dir = Path::new("C:/Users/Jeremypoon/.config/landdive/skill-packs/pstack/skills");
-    if pstack_dir.is_dir() {
+    let pstack_dir = home.as_ref().map(|h| {
+        h.join(".config")
+            .join("landdive")
+            .join("skill-packs")
+            .join("pstack")
+            .join("skills")
+    });
+    if pstack_dir.as_ref().is_some_and(|d| d.is_dir()) {
         assert!(lib.get("poteto-mode").is_some(), "pstack poteto-mode should load");
         assert!(
             lib.get("principle-laziness-protocol").is_some(),

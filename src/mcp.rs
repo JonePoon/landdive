@@ -103,6 +103,9 @@ pub struct McpServer {
     backend: Option<Backend>,
     policy_override: Option<EnterprisePolicy>,
     crew: Option<CrewOrchestrator>,
+    /// Unit tests run concurrently and must not observe another test's global crew handle.
+    #[cfg(test)]
+    isolate_global_crew: bool,
 }
 
 impl McpServer {
@@ -112,6 +115,8 @@ impl McpServer {
             backend: None,
             policy_override: None,
             crew: None,
+            #[cfg(test)]
+            isolate_global_crew: false,
         }
     }
 
@@ -122,6 +127,7 @@ impl McpServer {
             backend: None,
             policy_override: Some(policy),
             crew: None,
+            isolate_global_crew: true,
         }
     }
 
@@ -662,6 +668,10 @@ impl McpServer {
     fn find_crew_handle(&self) -> Option<CrewOrchestrator> {
         if self.crew.is_some() {
             return self.crew.clone();
+        }
+        #[cfg(test)]
+        if self.isolate_global_crew {
+            return None;
         }
         global_slot()
             .lock()
