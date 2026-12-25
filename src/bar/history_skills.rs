@@ -1,6 +1,6 @@
 //! 模块化拆分的「任务历史」与「Visual Skills 技能库」抽屉 UI 及状态操作。
 
-use super::widgets::license_lock_badge;
+use super::widgets::{license_lock_badge, policy_lock_note, should_show_license_lock};
 use super::*;
 
 const SKILLS_HEIGHT: f32 = 260.0;
@@ -552,6 +552,7 @@ impl BarApp {
         let skills_locked = !evaluate_license(Some(&self.state.settings.license_key))
             .entitlements
             .visual_skills;
+        let policy_locked = self.state.enterprise_policy.force_agent_mode.is_some();
         let mut upgrade_clicked = false;
         let mut refresh_clicked = false;
         let mut save_draft_clicked = false;
@@ -583,7 +584,11 @@ impl BarApp {
                         format!("技能库（匹配 {} / {total_count} 项）", filtered_indices.len())
                     };
                     ui.label(RichText::new(count_text).size(11.5).color(p.muted));
-                    if skills_locked && license_lock_badge(ui, &p) {
+                    if policy_locked {
+                        policy_lock_note(ui, &p, "force_agent_mode");
+                    } else if should_show_license_lock(policy_locked, skills_locked)
+                        && license_lock_badge(ui, &p)
+                    {
                         upgrade_clicked = true;
                     }
 

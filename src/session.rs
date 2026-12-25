@@ -49,6 +49,7 @@ pub struct ConfirmRequest {
     pub command_id: String,
     pub title: String,
     pub detail: Option<String>,
+    pub high_risk: bool,
 }
 
 fn clean_single_line(text: &str) -> String {
@@ -107,10 +108,19 @@ impl ConfirmRequest {
     pub fn from_command(command_id: &str, cmd: &Value) -> Self {
         let title = confirm_title(cmd);
         let detail = confirm_detail(cmd, &title);
+        let high_risk = cmd
+            .get("high_risk")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| {
+                cmd.get("risk")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| r.eq_ignore_ascii_case("high"))
+            });
         Self {
             command_id: command_id.to_owned(),
             title,
             detail,
+            high_risk,
         }
     }
 }

@@ -2347,6 +2347,7 @@ pub(crate) fn apply_command_policy(
                         "type": "computer.confirm",
                         "title": title,
                         "detail": detail,
+                        "high_risk": true,
                     }));
                 }
                 batch.commands.push(cmd);

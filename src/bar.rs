@@ -5354,9 +5354,13 @@ impl BarApp {
         ui.ctx().request_repaint_after(Duration::from_millis(500));
         let p = self.palette;
         let mut decision: Option<bool> = None;
+        let high_risk = req.high_risk;
         Frame::new()
-            .fill(p.warn_bg)
-            .stroke(Stroke::new(1.5, p.amber))
+            .fill(if high_risk { p.err_bg } else { p.warn_bg })
+            .stroke(Stroke::new(
+                1.5,
+                if high_risk { p.red } else { p.amber },
+            ))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
@@ -5364,19 +5368,23 @@ impl BarApp {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("高危操作需人工确认")
-                            .size(11.0)
-                            .strong()
-                            .color(p.amber),
+                        RichText::new(if high_risk {
+                            "高危操作需人工确认"
+                        } else {
+                            "需要人工确认"
+                        })
+                        .size(11.5)
+                        .strong()
+                        .color(if high_risk { p.red_text } else { p.amber_text() }),
                     );
                     ui.label(
                         RichText::new(format!("{remaining_secs}s 后自动拒绝"))
-                            .size(11.0)
+                            .size(11.5)
                             .strong()
                             .color(if remaining_secs <= 10 {
                                 p.red_text
                             } else {
-                                p.amber
+                                p.amber_text()
                             }),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5402,7 +5410,7 @@ impl BarApp {
                             ui,
                             &p,
                             "允许 (Alt+Y)",
-                            p.primary_tint(),
+                            if high_risk { p.danger_tint() } else { p.primary_tint() },
                             true,
                             ButtonSpec::ACTION,
                         )
@@ -5414,7 +5422,7 @@ impl BarApp {
                             ui,
                             &p,
                             "拒绝 (Alt+N)",
-                            p.danger_tint(),
+                            p.secondary_tint(),
                             true,
                             ButtonSpec::ACTION,
                         )
@@ -13719,6 +13727,7 @@ mod tests {
             command_id: "cmd_1".into(),
             title: "Delete file?".into(),
             detail: Some("Remove /tmp/a.txt".into()),
+            high_risk: false,
         };
         state.apply_event(SessionEvent::ConfirmPrompt(Some(req.clone())));
         assert_eq!(state.pending_confirm.as_ref(), Some(&req));
@@ -13754,6 +13763,7 @@ mod tests {
             command_id: "cmd_2".into(),
             title: "Send email?".into(),
             detail: None,
+            high_risk: false,
         };
         state.apply_event(SessionEvent::ConfirmPrompt(Some(req2)));
         assert_eq!(
@@ -13771,6 +13781,7 @@ mod tests {
             command_id: "cmd_3".into(),
             title: "Cancel me".into(),
             detail: None,
+            high_risk: false,
         })));
         state.apply_event(SessionEvent::ConfirmPrompt(None));
         assert!(state.pending_confirm.is_none());
@@ -13781,6 +13792,7 @@ mod tests {
             command_id: "cmd_4".into(),
             title: "Emergency stop".into(),
             detail: None,
+            high_risk: false,
         })));
         let t0 = Instant::now();
         assert_eq!(state.handle_escape(t0), None);
@@ -13798,6 +13810,7 @@ mod tests {
             command_id: "cmd_5".into(),
             title: "Disconnect cleanup".into(),
             detail: None,
+            high_risk: false,
         })));
         state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
         assert!(state.pending_confirm.is_none());
@@ -14627,6 +14640,7 @@ mod tests {
             command_id: "confirm-hidden-1".into(),
             title: "删除重要文件？".into(),
             detail: Some("即将执行 rm 操作".into()),
+            high_risk: false,
         };
         let effect = state
             .apply_bar_event(BarEvent::Session(SessionEvent::ConfirmPrompt(Some(
@@ -14707,6 +14721,7 @@ mod tests {
             command_id: "risk-1".into(),
             title: "执行高危删除？".into(),
             detail: Some("删除临时目录".into()),
+            high_risk: false,
         };
         state.apply_event(SessionEvent::ConfirmPrompt(Some(req1)));
         let t0 = state
@@ -14748,6 +14763,7 @@ mod tests {
             command_id: "risk-2".into(),
             title: "提交订单？".into(),
             detail: None,
+            high_risk: false,
         };
         state.apply_event(SessionEvent::ConfirmPrompt(Some(req2)));
         assert!(state.confirm_received_at.is_some());
@@ -14757,6 +14773,7 @@ mod tests {
             command_id: "risk-3".into(),
             title: "清空回收站？".into(),
             detail: None,
+            high_risk: false,
         };
         state.apply_event(SessionEvent::ConfirmPrompt(Some(req3)));
         assert!(
@@ -15588,6 +15605,44 @@ mod tests {
         state.apply_saved_config(&disabled);
         assert!(!state.base_opts.task_memory_enabled());
         Ok(())
+    }
+
+    #[test]
+    fn confirm_banner_two_tier_and_high_risk_flag_render() {
+        let ctx = egui::Context::default();
+        let opts = Options::parse_from(["landdive", "--bar", "--mode", "windows", "--provider", "qwen"]);
+        let (mut app, _rx) = test_bar_app(&ctx, opts);
+        configure_visuals(&ctx, &app.palette);
+        let now = Instant::now();
+
+        let normal = serde_json::json!({"title": "Save file?", "detail": "Overwrite draft"});
+        let high = serde_json::json!({"title": "Run shell", "high_risk": true});
+        let req_normal = ConfirmRequest::from_command("c1", &normal);
+        let req_high = ConfirmRequest::from_command("c2", &high);
+        assert!(!req_normal.high_risk);
+        assert!(req_high.high_risk);
+
+        for req in [req_normal, req_high] {
+            app.state.pending_confirm = Some(req.clone());
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(480.0, 240.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.confirm_banner_ui(ui, now);
+                },
+            );
+            out.textures_delta.clear();
+            assert_eq!(
+                app.state.pending_confirm.as_ref().map(|r| r.high_risk),
+                Some(req.high_risk)
+            );
+        }
+        app.state.pending_confirm = None;
     }
 
     #[test]

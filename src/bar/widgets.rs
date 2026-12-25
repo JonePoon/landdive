@@ -7,6 +7,12 @@ pub(crate) fn solid_primary_tint(p: &Palette) -> Tint {
     p.primary_tint()
 }
 
+/// Priority rule: when both entitlement lock and enterprise policy lock apply,
+/// only the enterprise policy lock is shown (never both).
+pub(crate) fn should_show_license_lock(policy_locked: bool, license_locked: bool) -> bool {
+    !policy_locked && license_locked
+}
+
 /// Entitlement (license) lock badge: ★ icon + 「升级解锁」primary button.
 /// Returns `true` on click so the caller can navigate to the plan/Account card.
 pub(crate) fn license_lock_badge(ui: &mut egui::Ui, p: &Palette) -> bool {
@@ -36,4 +42,17 @@ pub(crate) fn policy_lock_note(ui: &mut egui::Ui, p: &Palette, policy_field: &st
     response.response.on_hover_text(format!(
         "由企业策略文件 policy.toml 的 {policy_field} 字段锁定（只读）"
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_show_license_lock;
+
+    #[test]
+    fn policy_lock_takes_precedence_over_license_lock() {
+        assert!(should_show_license_lock(false, true));
+        assert!(!should_show_license_lock(true, true));
+        assert!(!should_show_license_lock(true, false));
+        assert!(!should_show_license_lock(false, false));
+    }
 }
