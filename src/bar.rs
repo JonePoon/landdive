@@ -9931,6 +9931,22 @@ impl Palette {
         }
     }
 
+    fn amber_text(&self) -> Color32 {
+        if self.dark {
+            self.amber
+        } else {
+            Color32::from_rgb(150, 74, 0) // #964A00 on warn_bg -> 5.70:1
+        }
+    }
+
+    fn ok_text(&self) -> Color32 {
+        if self.dark {
+            self.ok
+        } else {
+            Color32::from_rgb(18, 112, 60) // #12703C
+        }
+    }
+
     fn primary_tint(&self) -> Tint {
         Tint::solid(self.solid_primary, self.on_primary)
     }
@@ -10847,6 +10863,11 @@ impl eframe::App for BarApp {
         if ctx.input(|i| i.key_pressed(Key::Escape))
             && let Some(action) = self.state.handle_escape(now)
         {
+            // Only reached on double-Esc emergency stop (single Esc returns None
+            // from handle_escape and is never intercepted).
+            if self.full_settings.is_some() {
+                self.close_full_settings(&ctx);
+            }
             self.dispatch(action);
         }
         self.sync_confirm_attention(&ctx);

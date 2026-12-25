@@ -7,7 +7,8 @@ use super::*;
 pub(super) const FULL_SETTINGS_WIDTH: f32 = 920.0;
 pub(super) const FULL_SETTINGS_HEIGHT: f32 = 520.0;
 pub(super) const SETTINGS_RAIL_WIDTH: f32 = 160.0;
-const SAVE_BAR_HEIGHT: f32 = 32.0;
+const TITLE_BAR_HEIGHT: f32 = 44.0;
+const SAVE_BAR_HEIGHT: f32 = 36.0;
 
 /// Snapshot of bar state taken before entering the 920x520 full settings window,
 /// restored verbatim on close so we never collapse a previously expanded bar.
@@ -47,17 +48,13 @@ pub(super) fn visible_settings_tabs() -> Vec<SettingsTab> {
     ]
 }
 
-/// Left-rail 5 groups mapping 1:1 onto the existing eight `SettingsTab` tabs.
-pub(super) fn settings_nav_groups() -> [(&'static str, &'static [SettingsTab]); 5] {
+/// Left-rail 4 groups x 2 items (design v1.0 QA) mapping onto all eight SettingsTab.
+pub(super) fn settings_nav_groups() -> [(&'static str, &'static [SettingsTab]); 4] {
     [
         ("模型与规划", &[SettingsTab::Llm, SettingsTab::Planner]),
-        (
-            "语音与控制",
-            &[SettingsTab::Audio, SettingsTab::Wake, SettingsTab::Actions],
-        ),
-        ("账户与权益", &[SettingsTab::Account]),
-        ("通用设置", &[SettingsTab::General]),
-        ("诊断", &[SettingsTab::Diagnostics]),
+        ("语音与唤醒", &[SettingsTab::Audio, SettingsTab::Wake]),
+        ("控制与权益", &[SettingsTab::Actions, SettingsTab::Account]),
+        ("通用与系统", &[SettingsTab::General, SettingsTab::Diagnostics]),
     ]
 }
 
@@ -83,12 +80,28 @@ pub(super) fn normalize_settings_tab(tab: &mut SettingsTab) {
     }
 }
 
+/// Center the 920x520 window inside the current monitor size with a 16px margin.
+pub(super) fn centered_full_settings_pos(monitor_size: Vec2) -> Pos2 {
+    let x = ((monitor_size.x - FULL_SETTINGS_WIDTH) * 0.5).max(16.0);
+    let y = ((monitor_size.y - FULL_SETTINGS_HEIGHT) * 0.5).max(16.0);
+    Pos2::new(x, y)
+}
+
 impl BarApp {
     pub(super) fn open_full_settings(&mut self, ctx: &egui::Context) {
         if self.full_settings.is_some() {
             return;
         }
-        let saved_pos = ctx.input(|i| i.viewport().outer_rect.map(|rect| rect.min));
+        let saved_pos = ctx.input(|i| {
+            let vp = i.viewport();
+            vp.outer_rect.or(vp.inner_rect).map(|rect| rect.min)
+        });
+        let center_pos = ctx.input(|i| {
+            let vp = i.viewport();
+            vp.monitor_size
+                .map(|ms| centered_full_settings_pos(ms))
+                .or(saved_pos)
+        });
         self.full_settings = Some(FullSettingsRestore {
             was_expanded: self.state.expanded,
             saved_pane: self.state.pane,
@@ -97,6 +110,9 @@ impl BarApp {
         // Hide inline settings drawer so two settings views never show together.
         self.state.pane = None;
         self.requested_size = Vec2::ZERO;
+        if let Some(target) = center_pos {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(target));
+        }
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         ctx.request_repaint();
     }
@@ -191,33 +207,82 @@ impl BarApp {
 
         normalize_settings_tab(&mut self.state.settings.tab);
 
-        // Top title bar with explicit close/restore button.
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("完整设置").size(14.0).strong().color(p.text));
-            ui.label(
-                RichText::new("关闭后自动还原悬浮条尺寸与位置")
-                    .size(11.5)
-                    .color(p.muted),
+        // Self-drawn draggable title bar (window is borderless). Left rail and
+        // right buttons are excluded from the drag rect so buttons never drag.
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let row_w = ui.available_width();
+            let drag_w = (row_w - 156.0).max(140.0);
+            let (drag_rect, _) =
+                ui.allocate_exact_size(Vec2::new(drag_w, TITLE_BAR_HEIGHT), Sense::hover());
+            let icon_rect = egui::Rect::from_min_size(
+                Pos2::new(drag_rect.min.x + 2.0, drag_rect.center().y - 10.0),
+                Vec2::new(20.0, 20.0),
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if button(
-                    ui,
-                    "完成",
-                    p.primary_tint(),
-                    Lead::None,
-                    true,
-                    ButtonSpec::GHOST,
+            ui.painter().image(
+                self.mark.id(),
+                icon_rect,
+                egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            let text_x = icon_rect.max.x + 8.0;
+            ui.painter().text(
+                Pos2::new(text_x, drag_rect.center().y - 9.0),
+                egui::Align2::LEFT_CENTER,
+                "Landdive 完整设置",
+                egui::FontId::proportional(13.0),
+                p.text,
+            );
+            if drag_w > 360.0 {
+                ui.painter().text(
+                    Pos2::new(text_x + 132.0, drag_rect.center().y - 9.0),
+                    egui::Align2::LEFT_CENTER,
+                    "修改自动保存",
+                    egui::FontId::proportional(11.5),
+                    p.muted,
+                );
+            }
+            let drag_handle = ui
+                .interact(
+                    drag_rect,
+                    ui.scope_id().with("full_settings_title_drag"),
+                    Sense::drag(),
                 )
-                .on_hover_text("保存待写入更改并关闭完整设置")
+                .on_hover_cursor(egui::CursorIcon::Grab);
+            self.start_bar_drag(&drag_handle);
+
+            if ui
+                .add_sized(
+                    Vec2::new(96.0, 26.0),
+                    egui::Button::new(RichText::new("返回悬浮条").size(12.0).color(p.text))
+                        .fill(p.surface)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(CornerRadius::same(8)),
+                )
+                .on_hover_text("保存并还原悬浮条尺寸与位置")
                 .clicked()
-                {
-                    flags.close_full = true;
-                }
-            });
+            {
+                flags.close_full = true;
+            }
+            if ui
+                .add_sized(
+                    Vec2::new(32.0, 28.0),
+                    egui::Button::new(RichText::new("×").size(15.0).color(p.muted))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(8)),
+                )
+                .on_hover_text("关闭设置（自动保存）")
+                .clicked()
+            {
+                flags.close_full = true;
+            }
         });
+        let (title_sep, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(title_sep, 0.0, p.border);
 
         // Body row: 160px left rail + divider + right content area.
-        let body_h = (ui.available_height() - SAVE_BAR_HEIGHT - 18.0).max(120.0);
+        let body_h = (ui.available_height() - SAVE_BAR_HEIGHT - 14.0).max(120.0);
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
                 Vec2::new(SETTINGS_RAIL_WIDTH, body_h),
@@ -397,7 +462,13 @@ impl BarApp {
         id_salt: &str,
     ) {
         let p = self.palette;
-        ScrollArea::vertical()
+        let narrow_full = scroll_height > SETTINGS_HEIGHT && ui.available_width() < 760.0;
+        let scroll_area = if narrow_full {
+            ScrollArea::both()
+        } else {
+            ScrollArea::vertical()
+        };
+        scroll_area
             .id_salt(id_salt)
             .max_height(scroll_height)
             .min_scrolled_height(scroll_height)
@@ -478,9 +549,9 @@ impl BarApp {
             ui.set_min_height(SAVE_BAR_HEIGHT - 8.0);
             let (status_text, status_color) = match &self.state.settings.status {
                 SaveStatus::Clean => ("自动保存", p.muted),
-                SaveStatus::Pending => ("保存中…", p.amber),
-                SaveStatus::Saved => ("已保存", p.ok),
-                SaveStatus::Error(_) => ("保存失败", p.red_text),
+                SaveStatus::Pending => ("保存中…", p.amber_text()),
+                SaveStatus::Saved => ("已保存", p.ok_text()),
+                SaveStatus::Error(_) => ("未保存", p.red_text),
             };
             ui.label(
                 RichText::new(status_text)
@@ -494,6 +565,9 @@ impl BarApp {
                         .truncate(),
                 )
                 .on_hover_text(err.as_str());
+                if ui.small_button("复制错误").clicked() {
+                    ui.ctx().copy_text(err.clone());
+                }
             } else {
                 ui.label(
                     RichText::new("更改会自动保存到配置文件")
@@ -591,6 +665,14 @@ mod nav_tests {
                 "{tab:?} must appear exactly once in left rail"
             );
         }
+    }
+
+    #[test]
+    fn centered_position_keeps_margin_on_small_monitors() {
+        let p = centered_full_settings_pos(Vec2::new(1920.0, 1080.0));
+        assert_eq!(p, Pos2::new(500.0, 280.0));
+        let small = centered_full_settings_pos(Vec2::new(800.0, 600.0));
+        assert!(small.x >= 16.0 && small.y >= 16.0);
     }
 
     #[test]
