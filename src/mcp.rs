@@ -6,7 +6,10 @@
 //! Transport invariant: stdout carries strictly one compact JSON-RPC 2.0 message per line;
 //! all diagnostic logs and incidental child/backend prints are redirected to stderr.
 
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+};
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -22,9 +25,13 @@ use crate::{
             snapshot_foreground_with_capture,
         },
     },
+    crew::{
+        CrewConfig, CrewOrchestrator, CrewRunState, CrewStartRequest, CrewTask, SkillLibrary,
+        global_slot,
+    },
     frame::{FrameEncoding, RawPixelFormat, VideoFrame},
     llm::{
-        AgentMode,
+        AgentMode, LlmProviderKind,
         prompt::{AgentAction, translate_action},
         safety::check_dangerous,
         stream::mask_sensitive_rects,
@@ -52,13 +59,50 @@ const WRITE_TOOLS: &[&str] = &[
     "desktop_type",
     "desktop_hotkey",
     "desktop_open",
+    "crew_start",
 ];
+
+/// Local mstack / pstack skill-pack directories under the user home that exist on disk.
+/// Resolved via `USERPROFILE`/`HOME` (never hardcodes a username).
+pub fn default_crew_skill_dirs() -> Vec<PathBuf> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut dirs = Vec::new();
+    if let Some(home) = home {
+        for pack in ["mstack", "pstack"] {
+            let dir = home
+                .join(".config")
+                .join("landdive")
+                .join("skill-packs")
+                .join(pack)
+                .join("skills");
+            if dir.is_dir() {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs
+}
+
+/// Merge default mstack/pstack pack dirs with caller-supplied directories, deduplicating.
+pub fn merge_crew_skill_dirs(extra: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out = default_crew_skill_dirs();
+    for dir in extra {
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    out
+}
 
 /// Stateful MCP stdio server holding lazily initialized desktop backend resources.
 pub struct McpServer {
     opts: Options,
     backend: Option<Backend>,
     policy_override: Option<EnterprisePolicy>,
+    crew: Option<CrewOrchestrator>,
 }
 
 impl McpServer {
@@ -67,6 +111,7 @@ impl McpServer {
             opts,
             backend: None,
             policy_override: None,
+            crew: None,
         }
     }
 
@@ -76,6 +121,7 @@ impl McpServer {
             opts,
             backend: None,
             policy_override: Some(policy),
+            crew: None,
         }
     }
 
@@ -298,6 +344,7 @@ impl McpServer {
             name,
             "desktop_observe" | "desktop_click" | "desktop_type" | "desktop_hotkey"
                 | "desktop_open" | "desktop_ink_annotate" | "desktop_ink_clear" | "desktop_list_skills"
+                | "crew_start" | "crew_status" | "crew_steer" | "crew_control" | "crew_skills"
         ) {
             record_audit("mcp", name, &audit_target, false, "unknown tool");
             return Err(ToolDispatchError::UnknownTool(name.to_owned()));
@@ -313,6 +360,11 @@ impl McpServer {
                 "desktop_ink_annotate" => self.tool_desktop_ink_annotate(args).await,
                 "desktop_ink_clear" => self.tool_desktop_ink_clear().await,
                 "desktop_list_skills" => tool_desktop_list_skills(args),
+                "crew_start" => self.tool_crew_start(args, &policy).await,
+                "crew_status" => self.tool_crew_status(args).await,
+                "crew_steer" => self.tool_crew_steer(args),
+                "crew_control" => self.tool_crew_control(args),
+                "crew_skills" => self.tool_crew_skills(args),
                 _ => unreachable!(),
             }
         };
@@ -606,6 +658,345 @@ impl McpServer {
             Err(e) => tool_error(format!("Failed to clear ink overlay: {e:#}")),
         }
     }
+
+    fn find_crew_handle(&self) -> Option<CrewOrchestrator> {
+        if self.crew.is_some() {
+            return self.crew.clone();
+        }
+        global_slot()
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned())
+    }
+
+    async fn tool_crew_start(&mut self, args: &Value, policy: &EnterprisePolicy) -> Value {
+        let goal = args
+            .get("goal")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let tasks: Vec<CrewTask> = match args.get("tasks").filter(|v| !v.is_null()) {
+            Some(v) => {
+                if !v.is_array() {
+                    return tool_error("参数错误：`tasks` 必须是任务卡 JSON 对象数组");
+                }
+                match serde_json::from_value::<Vec<CrewTask>>(v.clone()) {
+                    Ok(tasks) => tasks,
+                    Err(e) => return tool_error(format!("参数 `tasks` 任务卡 JSON 解析失败：{e}")),
+                }
+            }
+            None => Vec::new(),
+        };
+        if goal.is_empty() && tasks.is_empty() {
+            return tool_error(
+                "参数错误：`goal`（非空目标文本）与 `tasks`（任务卡数组）至少提供一个",
+            );
+        }
+
+        if let Some(existing) = self.find_crew_handle()
+            && matches!(
+                existing.status().state,
+                CrewRunState::Running | CrewRunState::Paused
+            )
+        {
+            if args.get("replace").and_then(Value::as_bool).unwrap_or(false) {
+                existing.stop();
+            } else {
+                return tool_error(
+                    "已有正在运行的工程 Crew，请先调用 crew_control(action=\"stop\") 停止或等待完成，或传 replace=true 替换",
+                );
+            }
+        }
+
+        let workspace = args
+            .get("workspace")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+        let mut base_llm = self.opts.llm_config();
+        if let Some(provider) = args
+            .get("provider")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            match LlmProviderKind::parse_loose(provider) {
+                Some(kind) => base_llm.set_provider(kind),
+                None => {
+                    return tool_error(format!(
+                        "参数 `provider` 无法识别：`{provider}`（支持 openai-compatible / anthropic / gemini / skydive 或常见厂商别名）"
+                    ));
+                }
+            }
+        }
+        if let Some(base_url) = args
+            .get("base_url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            base_llm.base_url = base_url.to_owned();
+        }
+        if let Some(model) = args
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            base_llm.model = model.to_owned();
+        }
+        let mut mode = base_llm.agent_mode;
+        if let Some(raw_mode) = args.get("mode").and_then(Value::as_str) {
+            mode = match raw_mode.trim() {
+                "drive" => AgentMode::Drive,
+                "guide" => AgentMode::Guide,
+                "dry-run" | "dry_run" | "dryrun" => AgentMode::DryRun,
+                other => {
+                    return tool_error(format!(
+                        "参数 `mode` 仅支持 \"drive\" / \"guide\" / \"dry-run\"，收到 `{other}`"
+                    ));
+                }
+            };
+        }
+        if let Some(forced) = policy.force_agent_mode {
+            mode = forced;
+        }
+        base_llm.agent_mode = mode;
+
+        let mut extra_skill_dirs = Vec::new();
+        if let Some(arr) = args.get("extra_skill_dirs").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    extra_skill_dirs.push(PathBuf::from(s));
+                }
+            }
+        }
+
+        let crew_cfg = CrewConfig {
+            workspace: workspace.clone(),
+            extra_skill_dirs: merge_crew_skill_dirs(extra_skill_dirs),
+            mode,
+            ..Default::default()
+        };
+        let orch = match CrewOrchestrator::new(base_llm, crew_cfg) {
+            Ok(o) => o,
+            Err(e) => return tool_error(format!("创建工程 Crew 失败：{e:#}")),
+        };
+        let req = CrewStartRequest { goal: goal.clone(), tasks };
+        if let Err(e) = orch.start(req) {
+            return tool_error(format!("启动工程 Crew 失败：{e}"));
+        }
+        let state = orch.status().state;
+        self.crew = Some(orch.clone());
+        if let Ok(mut slot) = global_slot().lock() {
+            *slot = Some(orch);
+        }
+
+        tool_ok(
+            json!({
+                "started": true,
+                "state": state,
+                "goal": goal,
+                "workspace": workspace.display().to_string(),
+                "mode": mode.short_label(),
+                "message": "已启动，可用 crew_status 查看进度、crew_steer 实时插话",
+            })
+            .to_string(),
+        )
+    }
+
+    async fn tool_crew_status(&self, args: &Value) -> Value {
+        let Some(orch) = self.find_crew_handle() else {
+            return tool_ok(
+                json!({
+                    "state": "Idle",
+                    "tasks": [],
+                    "recent_events": [],
+                    "message": "尚未启动工程 Crew",
+                })
+                .to_string(),
+            );
+        };
+
+        let wait_secs = args
+            .get("wait_secs")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+            .min(5.0);
+        if wait_secs > 0.0 {
+            let initial = orch.status();
+            let initial_state = initial.state;
+            let initial_progress: Vec<_> = initial
+                .tasks
+                .iter()
+                .map(|t| (t.id.clone(), t.status))
+                .collect();
+            let initial_events = initial.recent_events.len();
+            let dur = std::time::Duration::from_secs_f64(wait_secs);
+            let _ = tokio::time::timeout(dur, async {
+                loop {
+                    let cur = orch.status();
+                    let progress: Vec<_> = cur
+                        .tasks
+                        .iter()
+                        .map(|t| (t.id.clone(), t.status))
+                        .collect();
+                    let terminal = matches!(
+                        cur.state,
+                        CrewRunState::Completed
+                            | CrewRunState::CompletedWithIssues
+                            | CrewRunState::Stopped
+                    );
+                    if terminal
+                        || cur.state != initial_state
+                        || progress != initial_progress
+                        || cur.recent_events.len() != initial_events
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            })
+            .await;
+        }
+
+        let status = orch.status();
+        match serde_json::to_value(status) {
+            Ok(v) => tool_ok(v.to_string()),
+            Err(e) => tool_error(format!("序列化 Crew 状态失败：{e}")),
+        }
+    }
+
+    fn tool_crew_steer(&self, args: &Value) -> Value {
+        let text = args
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if text.is_empty() {
+            return tool_error("参数错误：`text` 必须是非空字符串");
+        }
+        let Some(orch) = self.find_crew_handle() else {
+            return tool_ok(
+                json!({
+                    "ok": false,
+                    "status_state": CrewRunState::Idle,
+                    "message": "当前没有运行中的 Crew",
+                })
+                .to_string(),
+            );
+        };
+        match orch.steer(text) {
+            Ok(()) => tool_ok(
+                json!({
+                    "ok": true,
+                    "status_state": orch.status().state,
+                    "message": format!("已执行指令：{}", truncate_chars(text, 80)),
+                })
+                .to_string(),
+            ),
+            Err(e) => tool_ok(
+                json!({
+                    "ok": false,
+                    "status_state": orch.status().state,
+                    "message": e,
+                })
+                .to_string(),
+            ),
+        }
+    }
+
+    fn tool_crew_control(&self, args: &Value) -> Value {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+        if !matches!(action, "pause" | "resume" | "stop") {
+            return tool_error("参数错误：`action` 必须是 \"pause\" / \"resume\" / \"stop\"");
+        }
+        let Some(orch) = self.find_crew_handle() else {
+            return tool_ok(json!({ "ok": false, "message": "当前没有运行中的 Crew" }).to_string());
+        };
+        let message = match action {
+            "pause" => {
+                orch.pause();
+                "已暂停工程 Crew"
+            }
+            "resume" => {
+                orch.resume();
+                "已继续工程 Crew"
+            }
+            _ => {
+                orch.stop();
+                "已停止工程 Crew"
+            }
+        };
+        tool_ok(
+            json!({
+                "ok": true,
+                "action": action,
+                "state": orch.status().state,
+                "message": message,
+            })
+            .to_string(),
+        )
+    }
+
+    fn tool_crew_skills(&self, args: &Value) -> Value {
+        let workspace = args
+            .get("workspace")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let mut extra = Vec::new();
+        if let Some(arr) = args.get("extra_dirs").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    extra.push(PathBuf::from(s));
+                }
+            }
+        }
+        let extra_dirs = merge_crew_skill_dirs(extra);
+        let lib = SkillLibrary::discover(&workspace, &extra_dirs, true);
+        let skills = match args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(q) => lib.find(q),
+            None => lib.list(),
+        };
+        let items: Vec<Value> = skills
+            .into_iter()
+            .map(|s| {
+                let source = if s.builtin {
+                    "builtin".to_owned()
+                } else {
+                    s.dir
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "unknown".to_owned())
+                };
+                json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "description": truncate_chars(&s.description, 200),
+                    "builtin": s.builtin,
+                    "source": source,
+                    "dir": s.dir.map(|p| p.display().to_string()),
+                })
+            })
+            .collect();
+        tool_ok(json!({ "count": items.len(), "skills": items }).to_string())
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    let mut out: String = s.chars().take(max).collect();
+    if s.chars().count() > max {
+        out.push('…');
+    }
+    out
 }
 
 fn tool_desktop_list_skills(args: &Value) -> Value {
@@ -728,6 +1119,30 @@ fn summarize_tool_target(name: &str, args: &Value) -> String {
             let query = args.get("query").and_then(Value::as_str).unwrap_or("");
             format!("tag={tag} query={query}")
         }
+        "crew_start" => {
+            let goal = args.get("goal").and_then(Value::as_str).unwrap_or("");
+            format!("goal={}...", truncate_chars(goal, 40))
+        }
+        "crew_steer" => {
+            let chars = args
+                .get("text")
+                .and_then(Value::as_str)
+                .map_or(0, |s| s.chars().count());
+            format!("text_chars={chars}")
+        }
+        "crew_control" => args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        "crew_skills" => format!(
+            "query={}",
+            args.get("query").and_then(Value::as_str).unwrap_or("")
+        ),
+        "crew_status" => format!(
+            "wait_secs={}",
+            args.get("wait_secs").and_then(Value::as_f64).unwrap_or(0.0)
+        ),
         _ => "desktop".to_owned(),
     }
 }
@@ -1117,7 +1532,7 @@ fn i420_to_rgb(width: u32, height: u32, data: &[u8]) -> Result<RgbImage> {
     RgbImage::from_raw(width, height, rgb).context("Invalid I420 output dimensions")
 }
 
-/// Complete JSON Schema definitions for all 8 standard Landdive MCP tools.
+/// Complete JSON Schema definitions for all 13 Landdive MCP tools (8 desktop + 5 engineering crew).
 pub fn tool_definitions() -> Value {
     json!([
         {
@@ -1299,6 +1714,126 @@ pub fn tool_definitions() -> Value {
                     "query": {
                         "type": "string",
                         "description": "Optional case-insensitive keyword filter matching id, name, description, prompt, or tags."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "crew_start",
+            "description": "启动工程多机器人 Crew（非阻塞立即返回）。支持自然语言 goal（由 planner 拆解 DAG）或显式 tasks 任务卡数组（至少给其一）。运行期间用 crew_status 轮询进度、crew_steer 实时插话纠偏。绝不返回或记录 api_key。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal": {
+                        "type": "string",
+                        "description": "自然语言工程目标（与 tasks 二选一或同时提供）。"
+                    },
+                    "tasks": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "可选显式任务卡 JSON 数组（字段：id, title, goal, write_scope, requirements, acceptance, boundaries, depends_on, owner）。"
+                    },
+                    "workspace": {
+                        "type": "string",
+                        "description": "工程工作区目录（默认当前目录）。"
+                    },
+                    "extra_skill_dirs": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "额外工程技能扫描目录列表（自动包含本地 mstack/pstack 预置包）。"
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "可选模型名覆盖默认 LlmConfig.model。"
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["drive", "guide", "dry-run"],
+                        "description": "运行模式（默认取当前 agent_mode，企业策略 force_agent_mode 优先）。"
+                    },
+                    "base_url": {
+                        "type": "string",
+                        "description": "可选 OpenAI 兼容接口 base_url 覆盖。"
+                    },
+                    "provider": {
+                        "type": "string",
+                        "description": "可选 provider 覆盖（openai-compatible / anthropic / gemini / skydive 或 deepseek、qwen、kimi 等别名）。"
+                    },
+                    "replace": {
+                        "type": "boolean",
+                        "description": "若已有运行中的 Crew，为 true 时先 stop 旧实例再启动（默认 false 报错提示）。"
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "crew_status",
+            "description": "查询工程 Crew 当前状态与各任务验收裁决（只读，立即返回快照；可选 wait_secs 在有状态/进度变化或超时前短暂等待，上限 5 秒）。未启动过时返回 state=Idle。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "wait_secs": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 5,
+                        "description": "最长等待秒数（0..=5，默认 0 立即返回快照）。"
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "crew_steer",
+            "description": "实时对话插话/转向纠偏主入口。支持自由转向文本、@开发/@审查/@验收/@治理/@规划 或 @bot_id 定向消息，以及 暂停/继续/停止/进度 或 /pause /resume /stop /status 中文与斜杠命令。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "非空插话或控制指令文本。"
+                    }
+                },
+                "required": ["text"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "crew_control",
+            "description": "程序化直接控制工程 Crew（pause / resume / stop），不经自然语言解析。未启动 Crew 时返回 ok=false 的正常 JSON 结果。暂停/停止在企业只读策略下同样可用。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["pause", "resume", "stop"],
+                        "description": "控制动作：pause 暂停、resume 恢复、stop 急停并取消子进程树。"
+                    }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "crew_skills",
+            "description": "离线列出已加载的工程技能（内置治理技能 + ~/.config/alma/skills + mstack/pstack 预置包 + extra_dirs），无需 LLM API Key 或启动 Crew。description 截断至 200 字。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "可选关键词过滤（匹配 id / name / description / tags）。"
+                    },
+                    "extra_dirs": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "额外扫描的技能父目录列表。"
+                    },
+                    "workspace": {
+                        "type": "string",
+                        "description": "可选工作区目录（用于发现 .claude/.agents/.cursor/skills）。"
                     }
                 },
                 "additionalProperties": false
@@ -1515,7 +2050,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tools_list_exposes_all_eight_standard_tools_with_valid_schemas() {
+    async fn tools_list_exposes_all_thirteen_tools_with_valid_schemas() {
         let mut server = sandbox_server();
         let resp = server
             .handle_message(json!({
@@ -1528,7 +2063,7 @@ mod tests {
         let tools = resp["result"]["tools"]
             .as_array()
             .expect("tools must be an array");
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 13);
 
         let names: Vec<&str> = tools
             .iter()
@@ -1545,10 +2080,19 @@ mod tests {
                 "desktop_ink_annotate",
                 "desktop_ink_clear",
                 "desktop_list_skills",
+                "crew_start",
+                "crew_status",
+                "crew_steer",
+                "crew_control",
+                "crew_skills",
             ]
         );
 
         for tool in tools {
+            assert!(
+                tool["name"].as_str().is_some_and(|n| !n.is_empty()),
+                "tool entry missing name"
+            );
             assert!(
                 tool["description"]
                     .as_str()
@@ -1567,6 +2111,143 @@ mod tests {
                 tool["name"]
             );
         }
+        assert!(server.backend.is_none());
+    }
+
+    #[tokio::test]
+    async fn crew_tools_offline_status_control_steer_and_skills() -> Result<()> {
+        let mut server = sandbox_server();
+
+        let status = server
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 501,
+                "method": "tools/call",
+                "params": { "name": "crew_status", "arguments": {} }
+            }))
+            .await
+            .expect("crew_status response");
+        assert_eq!(status["result"]["isError"], false);
+        let body: Value =
+            serde_json::from_str(status["result"]["content"][0]["text"].as_str().unwrap())?;
+        assert_eq!(body["state"], "Idle");
+        assert_eq!(body["tasks"], json!([]));
+
+        for (idx, action) in ["pause", "resume", "stop"].into_iter().enumerate() {
+            let resp = server
+                .handle_message(json!({
+                    "jsonrpc": "2.0",
+                    "id": 510 + idx,
+                    "method": "tools/call",
+                    "params": { "name": "crew_control", "arguments": { "action": action } }
+                }))
+                .await
+                .expect("crew_control response");
+            assert_eq!(resp["result"]["isError"], false);
+            let b: Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())?;
+            assert_eq!(b["ok"], false);
+        }
+
+        let empty_steer = server
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 520,
+                "method": "tools/call",
+                "params": { "name": "crew_steer", "arguments": { "text": "   " } }
+            }))
+            .await
+            .expect("crew_steer response");
+        assert_eq!(empty_steer["result"]["isError"], true);
+        assert!(
+            empty_steer["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("参数错误")
+        );
+
+        let empty_start = server
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 521,
+                "method": "tools/call",
+                "params": { "name": "crew_start", "arguments": {} }
+            }))
+            .await
+            .expect("crew_start response");
+        assert_eq!(empty_start["result"]["isError"], true);
+
+        let tmp = tempfile::tempdir()?;
+        let skill_dir = tmp.path().join("test-crew-custom-skill");
+        std::fs::create_dir_all(&skill_dir)?;
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: test-crew-custom-skill\ndescription: 专门用于 S3 MCP 离线测试的自定义工程技能\n---\n\n# Test Skill\n",
+        )?;
+
+        let skills_resp = server
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 530,
+                "method": "tools/call",
+                "params": {
+                    "name": "crew_skills",
+                    "arguments": { "extra_dirs": [tmp.path().to_string_lossy()], "query": "test-crew-custom-skill" }
+                }
+            }))
+            .await
+            .expect("crew_skills response");
+        assert_eq!(skills_resp["result"]["isError"], false);
+        let skills_body: Value = serde_json::from_str(
+            skills_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )?;
+        assert!(skills_body["count"].as_u64().unwrap_or(0) >= 1);
+        let found = skills_body["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "test-crew-custom-skill")
+            .expect("custom test skill should be discovered");
+        assert_eq!(found["name"], "test-crew-custom-skill");
+        assert_eq!(found["builtin"], false);
+        assert!(
+            found["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("S3 MCP")
+        );
+        assert!(found["source"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(server.backend.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn crew_start_blocked_by_guide_policy_and_control_allowed() {
+        let mut server = sandbox_server_with_policy(EnterprisePolicy {
+            force_agent_mode: Some(AgentMode::Guide),
+            ..Default::default()
+        });
+        let start = server
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 540,
+                "method": "tools/call",
+                "params": { "name": "crew_start", "arguments": { "goal": "test" } }
+            }))
+            .await
+            .expect("crew_start policy response");
+        assert_eq!(start["result"]["isError"], true);
+
+        let control = server
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 541,
+                "method": "tools/call",
+                "params": { "name": "crew_control", "arguments": { "action": "stop" } }
+            }))
+            .await
+            .expect("crew_control policy response");
+        assert_eq!(control["result"]["isError"], false);
         assert!(server.backend.is_none());
     }
 
@@ -1769,7 +2450,7 @@ mod tests {
 
         let r2: Value = serde_json::from_str(lines[1])?;
         assert_eq!(r2["id"], 2);
-        assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 13);
 
         let r3: Value = serde_json::from_str(lines[2])?;
         assert_eq!(r3["id"], 3);

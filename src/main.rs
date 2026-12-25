@@ -4,14 +4,28 @@ use landdive::{
     auth,
     backend::Backend,
     brand,
+    crew::{
+        ControlDirective, CrewConfig, CrewOrchestrator, CrewRunState, CrewStartRequest, CrewStatus,
+        SkillLibrary, TaskStatus, Verdict, default_bot_roster, parse_control_directive,
+    },
     options::{Mode, Options, Transport},
     protocol::{self, Trace},
 };
 #[allow(unused_imports)]
 use landdive::{eprint, eprintln, print, println};
-use std::{ffi::OsString, io::IsTerminal, process::ExitCode};
+use std::{
+    ffi::OsString,
+    io::IsTerminal,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::{Duration, Instant},
+};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 async fn run_async(opts: Options) -> Result<()> {
+    if opts.crew || opts.crew_skills {
+        return run_crew_cli(opts).await;
+    }
     if opts.mcp {
         return landdive::mcp::run(opts).await;
     }
@@ -85,6 +99,8 @@ fn run(mut opts: Options) -> Result<()> {
     opts.validate()?;
     if !(opts.demo
         || opts.mcp
+        || opts.crew
+        || opts.crew_skills
         || opts.print_context
         || opts.install_gnome_extension
         || opts.check_update
@@ -113,7 +129,7 @@ fn main() -> ExitCode {
     enable_windows_dpi_awareness();
 
     let raw_os_args: Vec<OsString> = std::env::args_os().collect();
-    let normalized_args = normalize_mcp_subcommand(raw_os_args);
+    let normalized_args = normalize_crew_subcommand(normalize_mcp_subcommand(raw_os_args));
     let (cli_args, start_minimized) = strip_minimized_flag(normalized_args);
     let is_mcp = is_mcp_invocation(&cli_args);
 
@@ -194,6 +210,397 @@ fn normalize_mcp_subcommand(mut args: Vec<OsString>) -> Vec<OsString> {
         args[1] = OsString::from("--mcp");
     }
     args
+}
+
+/// Support `landdive crew`, `landdive crew skills`, and `landdive crew run <目标...>` subcommands.
+fn normalize_crew_subcommand(args: Vec<OsString>) -> Vec<OsString> {
+    if !args.get(1).is_some_and(|arg| arg == "crew") {
+        return args;
+    }
+    if args.get(2).is_some_and(|arg| arg == "skills") {
+        let mut out = vec![
+            args[0].clone(),
+            OsString::from("--crew"),
+            OsString::from("--crew-skills"),
+        ];
+        out.extend(args.iter().skip(3).cloned());
+        return out;
+    }
+    if args.get(2).is_some_and(|arg| arg == "run") {
+        return normalize_crew_run_args(&args);
+    }
+    let mut out = args;
+    out[1] = OsString::from("--crew");
+    out
+}
+
+/// Pure argument splitter for `landdive crew run <goal words...> [--flags...]` (index 2 == "run").
+fn normalize_crew_run_args(args: &[OsString]) -> Vec<OsString> {
+    let mut out = vec![args[0].clone(), OsString::from("--crew")];
+    let mut goal_words: Vec<String> = Vec::new();
+    let mut flags: Vec<OsString> = Vec::new();
+    let mut seen_flag = false;
+    for tok in args.iter().skip(3) {
+        if !seen_flag && tok.to_string_lossy().starts_with('-') {
+            seen_flag = true;
+        }
+        if seen_flag {
+            flags.push(tok.clone());
+        } else {
+            goal_words.push(tok.to_string_lossy().into_owned());
+        }
+    }
+    if !goal_words.is_empty() {
+        out.push(OsString::from("--crew-goal"));
+        out.push(OsString::from(goal_words.join(" ")));
+    }
+    out.extend(flags);
+    out
+}
+
+fn truncate_crew_text(text: &str, max_chars: usize) -> String {
+    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() > max_chars {
+        let mut s: String = single_line.chars().take(max_chars).collect();
+        s.push('…');
+        s
+    } else {
+        single_line
+    }
+}
+
+fn crew_skill_source_label(dir: Option<&Path>) -> String {
+    dir.map(|p| {
+        p.parent()
+            .map(|parent| parent.display().to_string())
+            .unwrap_or_else(|| p.display().to_string())
+    })
+    .unwrap_or_else(|| "内置技能".to_owned())
+}
+
+fn crew_state_label_zh(state: CrewRunState) -> &'static str {
+    match state {
+        CrewRunState::Idle => "空闲",
+        CrewRunState::Running => "运行中",
+        CrewRunState::Paused => "已暂停",
+        CrewRunState::Completed => "已完成",
+        CrewRunState::CompletedWithIssues => "已完成（有待补验/问题项）",
+        CrewRunState::Stopped => "已停止",
+    }
+}
+
+fn print_crew_final_report(st: &CrewStatus) {
+    println!("\n========== 工程 Crew 本轮总结 ==========");
+    println!(
+        "整体状态：{}（LLM 调用 {} 次，目标：{}）",
+        crew_state_label_zh(st.state),
+        st.llm_calls,
+        truncate_crew_text(&st.goal, 100)
+    );
+    for t in &st.tasks {
+        println!(
+            "  - [{}] {} | 状态：{} | 负责人：{} | 尝试 {} 次",
+            t.id,
+            t.title,
+            t.status.label_zh(),
+            t.owner,
+            t.attempt
+        );
+        for v in &t.verdicts {
+            println!(
+                "      验收「{}」：{}（退出码 {:?}，通过测试 {:?}）{}",
+                v.name,
+                v.verdict.label_zh(),
+                v.exit_code,
+                v.passed_tests,
+                if v.reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", truncate_crew_text(&v.reason, 120))
+                }
+            );
+        }
+        let needs_followup = t.status == TaskStatus::Unverified
+            || t.status == TaskStatus::Blocked
+            || matches!(t.last_verdict, Some(Verdict::NotVerified | Verdict::Blocked));
+        if needs_followup {
+            let reason = t
+                .notes
+                .last()
+                .cloned()
+                .or_else(|| t.verdicts.last().map(|v| v.reason.clone()))
+                .unwrap_or_else(|| "缺少有效验收通过证据（NotVerified/待补验 不算通过）".to_owned());
+            println!("      ↳ 待补验/阻塞原因：{}", truncate_crew_text(&reason, 160));
+        }
+    }
+    println!("输入新目标可继续派活，输入 /quit 退出");
+}
+
+fn write_crew_last_status(st: &CrewStatus) {
+    let Some(base) = landdive::config::default_state_dir() else {
+        return;
+    };
+    let dir = base.join("crew");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let tmp = dir.join("last_status.json.tmp");
+    let dst = dir.join("last_status.json");
+    if std::fs::write(&tmp, serde_json::to_string_pretty(st).unwrap_or_default()).is_ok() {
+        if dst.exists() {
+            let _ = std::fs::remove_file(&dst);
+        }
+        let _ = std::fs::rename(&tmp, &dst);
+    }
+}
+
+fn is_crew_terminal(state: CrewRunState) -> bool {
+    matches!(
+        state,
+        CrewRunState::Completed | CrewRunState::CompletedWithIssues | CrewRunState::Stopped
+    )
+}
+
+fn is_quit_command(line: &str) -> bool {
+    matches!(line.trim(), "/quit" | "/exit" | "退出程序")
+}
+
+async fn run_crew_cli(opts: Options) -> Result<()> {
+    let workspace = opts
+        .crew_workspace
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let extra_dirs = landdive::mcp::merge_crew_skill_dirs(opts.crew_skill_dir.clone());
+
+    if opts.crew_skills {
+        let lib = SkillLibrary::discover(&workspace, &extra_dirs, true);
+        let skills = lib.list();
+        let builtin_count = skills.iter().filter(|s| s.builtin).count();
+        println!("工程 Crew 技能库（工作区：{}）", workspace.display());
+        println!(
+            "共 {} 项技能：内置 {} 项，外部目录加载 {} 项。",
+            skills.len(),
+            builtin_count,
+            skills.len() - builtin_count
+        );
+        for dir in &extra_dirs {
+            let hits = skills
+                .iter()
+                .filter(|s| s.dir.as_deref().is_some_and(|d| d.starts_with(dir)))
+                .count();
+            println!("  目录 {}：命中 {} 项", dir.display(), hits);
+        }
+        println!("\nID | 名称 | 来源 | 简介");
+        println!("---|---|---|---");
+        for s in &skills {
+            println!(
+                "{} | {} | {} | {}",
+                s.id,
+                s.name,
+                crew_skill_source_label(s.dir.as_deref()),
+                truncate_crew_text(&s.description, 80)
+            );
+        }
+        return Ok(());
+    }
+
+    let base_llm = opts.llm_config();
+    let crew_cfg = CrewConfig {
+        workspace: workspace.clone(),
+        extra_skill_dirs: extra_dirs,
+        mode: base_llm.agent_mode,
+        ..Default::default()
+    };
+    let orch = CrewOrchestrator::new(base_llm.clone(), crew_cfg)?;
+    if let Ok(mut slot) = landdive::crew::global_slot().lock() {
+        *slot = Some(orch.clone());
+    }
+    let mut events_rx = orch.subscribe();
+
+    let roster = default_bot_roster();
+    let skill_count = orch.list_skills().len();
+    println!("========================================");
+    println!("  Landdive 多机器人工程 Crew 实时控制台");
+    println!("========================================");
+    println!(
+        "模型：provider={:?} ({}) | model={} | base_url={} | 模式={}",
+        base_llm.provider,
+        base_llm.provider.label(),
+        base_llm.model,
+        base_llm.base_url,
+        base_llm.agent_mode.short_label()
+    );
+    println!("工作区：{}", workspace.display());
+    println!(
+        "机器人阵容（6）：{}",
+        roster
+            .iter()
+            .map(|b| format!("{}({})", b.name, b.id))
+            .collect::<Vec<_>>()
+            .join("、")
+    );
+    println!("已发现工程技能：{} 项（离线加载，不发送密钥）", skill_count);
+    println!(
+        "实时控制：输入任意文字=实时转向纠偏；@开发/@审查/@验收/@治理/@规划=指定机器人；\n\
+         暂停/继续/停止/进度 或 /pause /resume /stop /status=立即控制；/quit=退出"
+    );
+
+    let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut goal = opts
+        .crew_goal
+        .clone()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if opts.has_explicit_prompt() {
+                Some(opts.prompt().trim().to_owned())
+            } else {
+                None
+            }
+        });
+
+    while goal.is_none() {
+        use std::io::Write as _;
+        print!("\n请输入第一个工程目标（输入 /quit 退出）：");
+        let _ = std::io::stdout().flush();
+        tokio::select! {
+            res = stdin_lines.next_line() => {
+                match res {
+                    Ok(Some(line)) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if is_quit_command(trimmed) {
+                            println!("[crew] 用户退出，未启动任务。");
+                            return Ok(());
+                        }
+                        goal = Some(trimmed.to_owned());
+                    }
+                    Ok(None) => {
+                        println!("\n[crew] stdin EOF，未启动任务，正常退出。");
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                println!("\n[crew] 收到 Ctrl+C，退出。");
+                return Ok(());
+            }
+        }
+    }
+
+    let initial_goal = goal.unwrap_or_default();
+    orch.start(CrewStartRequest {
+        goal: initial_goal,
+        tasks: Vec::new(),
+    })
+    .map_err(|e| anyhow::anyhow!("启动工程 Crew 失败：{e}"))?;
+
+    let mut reported_terminal = false;
+    let mut events_closed = false;
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    let mut last_tool_print: Option<Instant> = None;
+
+    loop {
+        tokio::select! {
+            line_res = stdin_lines.next_line() => {
+                match line_res {
+                    Ok(Some(line)) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if is_quit_command(trimmed) {
+                            orch.stop();
+                            println!("[crew] 收到退出命令，已停止所有工程任务并退出。");
+                            break;
+                        }
+                        let state = orch.status().state;
+                        let directive = parse_control_directive(trimmed, &roster);
+                        let pure_control = matches!(
+                            directive,
+                            ControlDirective::Pause
+                                | ControlDirective::Resume
+                                | ControlDirective::Stop
+                                | ControlDirective::Status
+                        );
+                        if is_crew_terminal(state) && !pure_control {
+                            match orch.start(CrewStartRequest {
+                                goal: trimmed.to_owned(),
+                                tasks: Vec::new(),
+                            }) {
+                                Ok(()) => {
+                                    reported_terminal = false;
+                                    println!("[crew] 已启动新一轮工程任务：{trimmed}");
+                                }
+                                Err(e) => println!("[crew] 启动新任务失败：{e}"),
+                            }
+                        } else if let Err(e) = orch.steer(trimmed) {
+                            println!("[crew] 指令执行失败：{e}");
+                        } else {
+                            println!("[crew] 已投递实时指令：{}", truncate_crew_text(trimmed, 80));
+                        }
+                    }
+                    Ok(None) => {
+                        orch.stop();
+                        println!("\n[crew] stdin EOF，已停止工程任务并正常退出。");
+                        break;
+                    }
+                    Err(e) => {
+                        orch.stop();
+                        return Err(e.into());
+                    }
+                }
+            }
+            ev = events_rx.recv(), if !events_closed => {
+                match ev {
+                    Ok(ev) => {
+                        if ev.kind == "tool" {
+                            let now = Instant::now();
+                            let throttled = last_tool_print
+                                .is_some_and(|t| now.duration_since(t) < Duration::from_secs(2));
+                            if throttled {
+                                continue;
+                            }
+                            last_tool_print = Some(now);
+                        }
+                        let scope = match (&ev.task_id, &ev.bot_id) {
+                            (Some(t), Some(b)) => format!("[{t}@{b}]"),
+                            (Some(t), None) => format!("[{t}]"),
+                            (None, Some(b)) => format!("[@{b}]"),
+                            (None, None) => String::new(),
+                        };
+                        println!("[{}] {} {}", ev.kind, scope, truncate_crew_text(&ev.message, 220));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        println!("[crew] 事件消费滞后，已跳过 {n} 条历史事件");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        events_closed = true;
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                let st = orch.status();
+                if is_crew_terminal(st.state) && !reported_terminal {
+                    print_crew_final_report(&st);
+                    reported_terminal = true;
+                } else if !is_crew_terminal(st.state) {
+                    reported_terminal = false;
+                }
+                write_crew_last_status(&st);
+            }
+            _ = tokio::signal::ctrl_c() => {
+                orch.stop();
+                println!("\n[crew] 收到 Ctrl+C，已停止工程任务并退出。");
+                break;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Returns `true` when normalized CLI arguments launch the MCP stdio server.
@@ -359,6 +766,8 @@ fn should_default_to_windows_mode(raw_args: &[String], opts: &Options) -> bool {
         && !opts.install_gnome_extension
         && !opts.reset_task_memory
         && !opts.mirror_window
+        && !opts.crew
+        && !opts.crew_skills
         && (opts.bar || opts.interactive || opts.mcp || opts.has_explicit_prompt())
 }
 
@@ -452,6 +861,84 @@ fn windows_cli_defaults_to_windows_mode_only_without_explicit_mode_flag() {
         &["--mcp".into(), "--mode".into(), "sandbox".into()],
         &mcp_sandbox
     ));
+}
+
+#[test]
+fn crew_subcommand_normalizes_variants_and_preserves_flags() {
+    // 1. Bare `landdive crew` -> `--crew`
+    let bare = normalize_crew_subcommand(vec!["landdive".into(), "crew".into()]);
+    let opts = Options::parse_from(&bare);
+    assert!(opts.crew && !opts.crew_skills && opts.crew_goal.is_none());
+
+    // 2. `landdive crew skills` -> `--crew --crew-skills`
+    let skills = normalize_crew_subcommand(vec![
+        "landdive".into(),
+        "crew".into(),
+        "skills".into(),
+    ]);
+    let opts = Options::parse_from(&skills);
+    assert!(opts.crew && opts.crew_skills);
+
+    // 3. `landdive crew run 修bug` -> `--crew --crew-goal "修bug"`
+    let run = normalize_crew_subcommand(vec![
+        "landdive".into(),
+        "crew".into(),
+        "run".into(),
+        "修bug".into(),
+    ]);
+    let opts = Options::parse_from(&run);
+    assert!(opts.crew && !opts.crew_skills);
+    assert_eq!(opts.crew_goal.as_deref(), Some("修bug"));
+
+    // 4. Multi-word goal + trailing flags preserved verbatim for clap
+    let run_flags = normalize_crew_subcommand(vec![
+        "landdive".into(),
+        "crew".into(),
+        "run".into(),
+        "修一下".into(),
+        "测试".into(),
+        "--crew-workspace".into(),
+        "D:/proj".into(),
+        "--crew-skill-dir".into(),
+        "D:/skills".into(),
+    ]);
+    let opts = Options::parse_from(&run_flags);
+    assert!(opts.crew);
+    assert_eq!(opts.crew_goal.as_deref(), Some("修一下 测试"));
+    assert_eq!(opts.crew_workspace.as_deref(), Some(Path::new("D:/proj")));
+    assert_eq!(opts.crew_skill_dir, vec![PathBuf::from("D:/skills")]);
+
+    // 5. Non-crew invocations (including --prompt "crew") untouched
+    let prompt_mcp = normalize_crew_subcommand(vec![
+        "landdive".into(),
+        "--prompt".into(),
+        "crew".into(),
+    ]);
+    assert_eq!(
+        prompt_mcp,
+        vec!["landdive", "--prompt", "crew"]
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>()
+    );
+    assert!(!Options::parse_from(&prompt_mcp).crew);
+
+    // 6. `crew` composes cleanly with mcp normalizer and conflicts with --bar/--mcp
+    let chained = normalize_crew_subcommand(normalize_mcp_subcommand(vec![
+        "landdive".into(),
+        "crew".into(),
+        "--crew-skill-dir".into(),
+        "/tmp/skills".into(),
+    ]));
+    assert!(chained.iter().any(|a| a == "--crew"));
+    assert!(
+        Options::try_parse_from(["landdive", "--crew", "--bar"]).is_err(),
+        "crew must conflict with bar"
+    );
+    assert!(
+        Options::try_parse_from(["landdive", "--crew", "--mcp"]).is_err(),
+        "crew must conflict with mcp"
+    );
 }
 
 #[test]

@@ -41,7 +41,7 @@
 | **Windows 点击穿透画布** | Win32 `WS_EX_LAYERED \| WS_EX_TRANSPARENT` | Windows 暂不支持屏幕画笔 | **完整保留并适配任意多模态大模型画框 / 画圈 / 箭头 / 中文卡片 + 可配 TTL 自动淡出** |
 | **Windows UIA 控件感知** | 无 | 有（未实机验收） | **原生 `IUIAutomation` 前台控件提取 + 严格密码框屏蔽 + UIPI 提权探测** |
 | **运行依赖与分发** | 单 EXE（需伴生 `freefall-rtc.exe`） | 需捆绑 Python 运行时 + 本地 WebSocket Brain | **单一瘦身纯 Rust `landdive.exe` + 商业 Inno Setup 安装包与 SHA-256 自更新** |
-| **安全治理与开放协议** | 基础确认弹窗 | Drive / Guide / Dry-run + 风险拦截 | **三模式快切 + 企业 `policy.toml` 策略锁与 `audit.jsonl` 审计 + 8 工具 MCP Server + 全局双按 `Esc` 急停** |
+| **安全治理与开放协议** | 基础确认弹窗 | Drive / Guide / Dry-run + 风险拦截 | **三模式快切 + 企业 `policy.toml` 策略锁与 `audit.jsonl` 审计 + 13 工具 MCP Server + 全局双按 `Esc` 急停** |
 
 ---
 
@@ -186,7 +186,11 @@ Landdive 内置生产级 **MCP（Model Context Protocol）JSON-RPC 2.0 over stdi
 }
 ```
 
-> 暴露 8 个标准工具：`desktop_observe`（截屏 + UIA `#N` 控件树，自动涂黑密码区并拦截密码管理器）、`desktop_click`、`desktop_type`、`desktop_hotkey`、`desktop_open`、`desktop_ink_annotate`、`desktop_ink_clear`、`desktop_list_skills`（查询内置与自定义 Visual Skills 桌面 SOP 清单）。全部工具受企业 `policy.toml` 策略管控（支持彻底禁用 MCP 或按只读模式拦截写操作）并输出脱敏结构化审计日志至 `audit.jsonl`；所有诊断日志仅输出到 `stderr`，保证 `stdout` 协议流纯净。
+> 暴露 13 个工具：8 个桌面标准工具 `desktop_observe`（截屏 + UIA `#N` 控件树，自动涂黑密码区并拦截密码管理器）、`desktop_click`、`desktop_type`、`desktop_hotkey`、`desktop_open`、`desktop_ink_annotate`、`desktop_ink_clear`、`desktop_list_skills`（查询内置与自定义 Visual Skills 桌面 SOP 清单），以及 5 个多机器人工程团队工具 `crew_start`、`crew_status`、`crew_steer`、`crew_control`、`crew_skills`。全部工具受企业 `policy.toml` 策略管控（支持彻底禁用 MCP 或按只读模式拦截写操作）并输出脱敏结构化审计日志至 `audit.jsonl`；所有诊断日志仅输出到 `stderr`，保证 `stdout` 协议流纯净。
+
+### 4.1 多机器人工程团队（Crew）
+
+Landdive 内置 6 机器人工程 Crew（规划/开发/审查/验收/治理/调研）与本地 poteto（pstack）、mstack、治理技能库协同：外部 Agent 可通过 MCP 工具 `crew_start` / `crew_status` / `crew_steer` / `crew_control` / `crew_skills` 启动多机器人任务、实时插话纠偏与暂停/恢复/急停；本地用户可直接使用 `landdive crew` 进入实时交互控制台、`landdive crew run <目标>` 直接派活、`landdive crew skills` 离线浏览技能（无需 LLM API Key）。完整架构、验收铁律、MCP 示例与实时命令表见 [docs/crew.md](docs/crew.md)。
 
 ---
 

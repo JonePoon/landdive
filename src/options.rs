@@ -312,6 +312,25 @@ pub struct Options {
         ]
     )]
     pub mcp: bool,
+    /// 启动多机器人工程 Crew 实时交互控制台（可用 --crew-goal 指定初始目标）。
+    #[arg(
+        long,
+        help_heading = "Engineering Crew",
+        conflicts_with_all = ["bar", "mcp", "probe", "login", "ui"]
+    )]
+    pub crew: bool,
+    /// 离线列出已加载的 Crew 工程技能（poteto/mstack/治理技能）后退出，无需 LLM API Key。
+    #[arg(long, help_heading = "Engineering Crew")]
+    pub crew_skills: bool,
+    /// 额外扫描工程技能的目录（可重复传入），指向包含各技能子目录的父目录。
+    #[arg(long, value_name = "DIR", help_heading = "Engineering Crew")]
+    pub crew_skill_dir: Vec<PathBuf>,
+    /// Crew 工程工作区目录（默认当前工作目录）。
+    #[arg(long, value_name = "DIR", help_heading = "Engineering Crew")]
+    pub crew_workspace: Option<PathBuf>,
+    /// Crew 初始工程目标（也可由 --prompt 或交互输入提供）。
+    #[arg(long, value_name = "TEXT", help_heading = "Engineering Crew")]
+    pub crew_goal: Option<String>,
     /// Launch the native floating bar. Use --transport chrome for a text-only Chromium peer.
     #[arg(long)]
     pub bar: bool,
