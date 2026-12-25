@@ -189,7 +189,7 @@ Crew CLI 与 MCP 在构造 `extra_dirs` 时还会显式合并 `default_crew_skil
 - `--crew-workspace <DIR>`：指定工作区目录（默认 `current_dir()`）。
 - `--crew-goal <TEXT>`：指定初始目标（也可由用户显式传入的 `--prompt` 提供）。
 
-模型配置取自 `opts.llm_config()`（读取 `config.toml` 的 `[llm]`、预设与 `--provider` / `--model` / `--base-url` / `--agent-mode` 等通用覆盖项），**绝不硬编码 GPT/OpenAI，也不要求 ChatGPT/Skydive 账号**；欢迎横幅只打印 provider、model、base_url、模式，绝不打印 API Key。
+模型配置取自 `opts.llm_config()`（读取 `config.toml` 的 `[llm]`、预设与 `--provider` / `--llm-model` / `--llm-base-url` / `--agent-mode` 等通用覆盖项），**绝不硬编码 GPT/OpenAI，也不要求 ChatGPT/Skydive 账号**；欢迎横幅只打印 provider、model、base_url、模式，绝不打印 API Key。
 
 ### 8.2 交互循环与实时控制命令表
 
