@@ -12,6 +12,7 @@ pub mod bar;
 pub mod brand;
 pub mod browser;
 pub mod config;
+pub mod crew;
 mod cursor;
 pub mod demo;
 mod fonts;
