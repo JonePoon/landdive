@@ -15,7 +15,11 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    backend::{Backend, Capture, win_hooks::GlobalEscStop, win_uia},
+    backend::{
+        Backend, Capture,
+        win_hooks::{GlobalEscStop, PhysicalInputMonitor},
+        win_uia,
+    },
     frame::{FrameEncoding, VideoFrame},
     history::{TaskOutcome, TaskRecord, now_unix_secs},
     ink::Tone,
@@ -25,8 +29,8 @@ use crate::{
         instant,
         live::{ActionResolveResult, BatchExecResult, BoxFuture, LiveHost, run_live_goal},
         prompt::{
-            AgentAction, AgentTurn, append_task_memory_context, build_system_prompt,
-            make_ink_text, parse_agent_turn, resolve_uia_element_action, translate_action,
+            AgentAction, AgentTurn, append_task_memory_context, build_system_prompt, make_ink_text,
+            parse_agent_turn, resolve_uia_element_action, translate_action,
         },
         safety::{build_dry_run_preview, check_dangerous_with_options, is_acting_command},
         stream::{
@@ -36,7 +40,10 @@ use crate::{
     },
     options::{Mode, Options},
     protocol::{Screen, Trace},
-    session::{self, ConnectionState, ControlCommand, Incoming, Packet, SessionEvent},
+    session::{
+        self, ConnectionState, ControlCommand, Incoming, Packet, SessionEvent,
+        run_control::AgentRunControl,
+    },
 };
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
@@ -104,7 +111,7 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
     let screen = backend.screen;
     let stay_connected = opts.interactive || opts.bar || opts.ui;
 
-    let driver = AgentDriver::new(
+    let mut driver = AgentDriver::new(
         opts,
         llm_cfg,
         llm_client,
@@ -113,6 +120,7 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
         stay_connected,
         None,
     );
+    driver.set_run_control(session.run_control());
 
     let exchange = async {
         tokio::select! {
@@ -228,15 +236,61 @@ pub async fn run_controlled(
     let capture = backend.capture.clone();
     let screen = backend.screen;
 
-    let driver = AgentDriver::new(
+    // One shared run-control state machine across Session (per-command gate) and AgentDriver
+    // (steer keywords, model-step pause gate, cancellation).
+    let run_control = Arc::new(AgentRunControl::new(
+        llm_cfg.physical_input_priority,
+        llm_cfg.action_speed,
+        cancel.clone(),
+    ));
+    let mut session = session;
+    session.set_run_control(run_control.clone());
+
+    let mut driver = AgentDriver::new(
         opts,
-        llm_cfg,
+        llm_cfg.clone(),
         llm_client,
         capture,
         screen,
         true,
         Some(observer.clone()),
     );
+    driver.set_run_control(run_control.clone());
+    driver.set_cancel_token(cancel.clone());
+
+    // Physical input priority: monitor non-injected keyboard/mouse hooks and forward activity
+    // transitions into `run_control`. The guard lives until `run_controlled` returns (Drop unhooks
+    // and joins the monitor thread). Hook startup failure never blocks the session.
+    let mut _input_monitor_guard = None;
+    if llm_cfg.physical_input_priority {
+        match PhysicalInputMonitor::start(Duration::from_millis(700)) {
+            Ok((guard, mut monitor_rx)) => {
+                _input_monitor_guard = Some(guard);
+                let rc_forward = run_control.clone();
+                let cancel_forward = cancel.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = cancel_forward.cancelled() => break,
+                            changed = monitor_rx.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                                let active = *monitor_rx.borrow_and_update();
+                                rc_forward.set_user_active(active);
+                            }
+                        }
+                    }
+                });
+            }
+            Err(err) => {
+                let _ = observer.send(SessionEvent::Log(format!(
+                    "物理键鼠优先监听不可用，已回退为仅手动暂停控制: {err:#}"
+                )));
+            }
+        }
+    }
 
     let exchange = async {
         tokio::select! {
@@ -575,10 +629,9 @@ where
                         )
                     });
                 }
-                let backoff = Duration::from_millis(
-                    (200u64.saturating_mul(u64::from(attempt))).min(1000),
-                )
-                .min(remaining_after);
+                let backoff =
+                    Duration::from_millis((200u64.saturating_mul(u64::from(attempt))).min(1000))
+                        .min(remaining_after);
                 if let Some((seq, frame)) = frame_buffer.wait_fresh(max_age, backoff).await {
                     return Ok((Some(seq), frame));
                 }
@@ -600,6 +653,8 @@ struct AgentDriver {
     base_context: String,
     actions_summary: Option<String>,
     observer: Option<mpsc::UnboundedSender<SessionEvent>>,
+    run_control: Arc<AgentRunControl>,
+    cancel: CancellationToken,
 }
 
 impl AgentDriver {
@@ -644,6 +699,11 @@ impl AgentDriver {
                     None
                 }
             });
+        let run_control = Arc::new(AgentRunControl::new(
+            llm_cfg.physical_input_priority,
+            llm_cfg.action_speed,
+            CancellationToken::new(),
+        ));
         Self {
             mode: opts.mode,
             llm_cfg,
@@ -657,7 +717,18 @@ impl AgentDriver {
             base_context,
             actions_summary,
             observer,
+            run_control,
+            cancel: CancellationToken::new(),
         }
+    }
+
+    pub fn set_run_control(&mut self, rc: Arc<AgentRunControl>) {
+        self.cancel = rc.cancel_token().clone();
+        self.run_control = rc;
+    }
+
+    pub fn set_cancel_token(&mut self, cancel: CancellationToken) {
+        self.cancel = cancel;
     }
 
     async fn acquire_fresh_frame(
@@ -864,27 +935,48 @@ impl AgentDriver {
                     }
                 };
                 // Forward mid-task user text as live steering unless the user explicitly enters
-                // a stop/reset command (`stop`, `停止`, `/new ...`), preserving context just like Skydive!
+                // a stop/pause/resume/reset command, preserving context just like Skydive.
                 let steer_pump = async {
                     if !self.stay_connected {
                         return std::future::pending::<GoalOutcome>().await;
                     }
                     loop {
                         match active_goal_rx.recv().await {
-                            Some(next) => {
-                                let lower = next.trim().to_ascii_lowercase();
-                                if matches!(lower.as_str(), "stop" | "停" | "停止" | "取消" | "/stop") {
-                                    return GoalOutcome::UserStopped;
+                            Some(next) => match classify_steer_text(&next) {
+                                SteerAction::Stop => return GoalOutcome::UserStopped,
+                                SteerAction::Pause => {
+                                    self.run_control.pause();
+                                    let msg = "已暂停，说“继续”或点继续恢复";
+                                    Self::send_status(&incoming, msg).await;
+                                    if let Some(obs) = &self.observer {
+                                        let _ = obs.send(SessionEvent::Status {
+                                            text: msg.to_owned(),
+                                            tone: Tone::Warning,
+                                        });
+                                    }
                                 }
-                                if let Some(fresh) = next
-                                    .trim()
-                                    .strip_prefix("/new ")
-                                    .or_else(|| next.trim().strip_prefix("新任务 "))
-                                {
-                                    return GoalOutcome::Preempted(fresh.trim().to_owned());
+                                SteerAction::Resume => {
+                                    self.run_control.resume();
+                                    let msg = "已继续";
+                                    Self::send_status(&incoming, msg).await;
+                                    if let Some(obs) = &self.observer {
+                                        let _ = obs.send(SessionEvent::Status {
+                                            text: msg.to_owned(),
+                                            tone: Tone::Info,
+                                        });
+                                    }
+                                    let _ = steer_tx.send(
+                                        "[用户已恢复操作：刚才暂停期间可能已手动操作鼠标键盘，请结合最新画面继续]"
+                                            .to_owned(),
+                                    );
                                 }
-                                let _ = steer_tx.send(next);
-                            }
+                                SteerAction::NewGoal(fresh) => {
+                                    return GoalOutcome::Preempted(fresh);
+                                }
+                                SteerAction::Steer(text) => {
+                                    let _ = steer_tx.send(text);
+                                }
+                            },
                             None => return GoalOutcome::ChannelClosed,
                         }
                     }
@@ -892,21 +984,21 @@ impl AgentDriver {
                 tokio::select! {
                     biased;
                     _ = esc_fut => GoalOutcome::EmergencyStop,
+                    _ = self.cancel.cancelled() => GoalOutcome::Cancelled,
                     outcome = steer_pump => outcome,
                     res = run_fut => GoalOutcome::Finished(res),
                 }
             };
             goal_rx = active_goal_rx;
-            let duration_ms = goal_started
-                .elapsed()
-                .as_millis()
-                .min(u128::from(u64::MAX)) as u64;
-            let stats_snapshot = goal_stats
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
+            let duration_ms = goal_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            let stats_snapshot = goal_stats.lock().map(|g| g.clone()).unwrap_or_default();
 
             match goal_outcome {
+                GoalOutcome::Cancelled => {
+                    Self::send_release(&incoming, goal_counter).await;
+                    self.emit_log("会话已取消，停止当前任务".into());
+                    break;
+                }
                 GoalOutcome::EmergencyStop => {
                     Self::send_release(&incoming, goal_counter).await;
                     let msg = "已通过双按 Esc 紧急停止 (Emergency stopped)";
@@ -1101,7 +1193,20 @@ impl AgentDriver {
         ack_rx: &mut mpsc::UnboundedReceiver<Value>,
     ) -> Result<(Vec<String>, bool, bool, bool)> {
         if commands.is_empty() {
-            return Ok((vec!["- no commands executed".to_owned()], false, false, false));
+            return Ok((
+                vec!["- no commands executed".to_owned()],
+                false,
+                false,
+                false,
+            ));
+        }
+        if !self.run_control.wait_ready(false).await {
+            return Ok((
+                vec!["- execution cancelled".to_owned()],
+                false,
+                false,
+                false,
+            ));
         }
 
         let mut updates = Vec::with_capacity(commands.len());
@@ -1111,10 +1216,7 @@ impl AgentDriver {
 
         for (idx, cmd) in commands.into_iter().enumerate() {
             let cmd_id = format!("llm_{goal_id}_{step}_{idx}");
-            let kind = cmd["type"]
-                .as_str()
-                .unwrap_or("unknown")
-                .to_owned();
+            let kind = cmd["type"].as_str().unwrap_or("unknown").to_owned();
             id_to_kind.insert(cmd_id.clone(), kind);
             id_is_acting.insert(cmd_id.clone(), is_acting_command(&cmd));
             expected_ids.push(cmd_id.clone());
@@ -1134,13 +1236,16 @@ impl AgentDriver {
         )
         .await?;
 
-        let outcomes = match wait_for_command_results(ack_rx, &expected_ids).await {
+        let outcomes = match wait_for_command_results(ack_rx, &expected_ids, &self.cancel).await {
             Ok(o) => o,
             Err(e)
-                if e.chain()
-                    .any(|c| c.to_string().contains("Timed out waiting for command execution results")) =>
+                if e.chain().any(|c| {
+                    c.to_string()
+                        .contains("Timed out waiting for command execution results")
+                }) =>
             {
-                let msg = "指令执行回执超时（可能已发送）；下一次发送类操作将要求重新确认。".to_owned();
+                let msg =
+                    "指令执行回执超时（可能已发送）；下一次发送类操作将要求重新确认。".to_owned();
                 return Ok((vec![format!("- {msg}")], false, false, true));
             }
             Err(e) => return Err(e),
@@ -1153,10 +1258,7 @@ impl AgentDriver {
         let mut acting_ok = 0usize;
         let mut executed_kinds = Vec::with_capacity(expected_ids.len());
         for id in &expected_ids {
-            let kind = id_to_kind
-                .get(id)
-                .map(String::as_str)
-                .unwrap_or("command");
+            let kind = id_to_kind.get(id).map(String::as_str).unwrap_or("command");
             let ok = outcomes.get(id).copied().unwrap_or(false);
             if id_is_acting.get(id).copied().unwrap_or(false) {
                 acting_attempted += 1;
@@ -1194,9 +1296,8 @@ impl AgentDriver {
         }
         if !executed_kinds.is_empty() {
             let summary_target = executed_kinds.join(",");
-            let detail = format!(
-                "goal={goal_id} step={step} ok={succeeded_count} fail={failed_count}"
-            );
+            let detail =
+                format!("goal={goal_id} step={step} ok={succeeded_count} fail={failed_count}");
             crate::policy::record_audit(
                 "gui",
                 "exec_batch",
@@ -1222,6 +1323,10 @@ impl AgentDriver {
         goal_stats: &Arc<Mutex<GoalStats>>,
     ) -> Result<()> {
         // Level 1: Zero-model instant local command routing (~1ms, 0 tokens).
+        if !self.run_control.wait_ready(false).await || self.cancel.is_cancelled() {
+            Self::send_release(incoming, goal_id).await;
+            return Ok(());
+        }
         if self.llm_cfg.instant_commands
             && !self.llm_cfg.realtime_game_mode
             && let Some(matched) = instant::try_match(goal)
@@ -1233,13 +1338,7 @@ impl AgentDriver {
             ));
             Self::send_status(incoming, &format!("瞬间执行 · {}", matched.description)).await;
 
-            let batch = apply_command_policy(
-                matched.commands,
-                goal,
-                self.screen,
-                &self.llm_cfg,
-                1,
-            );
+            let batch = apply_command_policy(matched.commands, goal, self.screen, &self.llm_cfg, 1);
             for note in &batch.notes {
                 self.emit_log(note.clone());
             }
@@ -1260,7 +1359,9 @@ impl AgentDriver {
 
             let summary = match self.llm_cfg.agent_mode {
                 AgentMode::DryRun => format!("演练预览（0 tokens）：{}", matched.description),
-                AgentMode::Guide if batch.notes.iter().any(|n| n.contains("Guide mode blocked")) => {
+                AgentMode::Guide
+                    if batch.notes.iter().any(|n| n.contains("Guide mode blocked")) =>
+                {
                     format!("Guide 模式已拦截执行：{}", matched.description)
                 }
                 _ => format!("已完成（0 tokens）：{}", matched.description),
@@ -1440,14 +1541,14 @@ impl AgentDriver {
                                 .await
                             {
                                 Ok(Some((gx, gy))) => {
-                                    let px = (gx * clean_meta.scale_x)
-                                        .round()
-                                        .clamp(0.0, f64::from(self.driver.screen.width.saturating_sub(1)))
-                                        as i64;
-                                    let py = (gy * clean_meta.scale_y)
-                                        .round()
-                                        .clamp(0.0, f64::from(self.driver.screen.height.saturating_sub(1)))
-                                        as i64;
+                                    let px = (gx * clean_meta.scale_x).round().clamp(
+                                        0.0,
+                                        f64::from(self.driver.screen.width.saturating_sub(1)),
+                                    ) as i64;
+                                    let py = (gy * clean_meta.scale_y).round().clamp(
+                                        0.0,
+                                        f64::from(self.driver.screen.height.saturating_sub(1)),
+                                    ) as i64;
                                     return Ok(Some(vec![json!({
                                         "type": "computer.click",
                                         "x": px,
@@ -1529,11 +1630,16 @@ impl AgentDriver {
         let mut consecutive_parse_failures: u32 = 0;
         let mut total_usage = LlmUsage::default();
         let mut total_cost_usd: f64 = 0.0;
-        let primary_free_local =
-            is_free_local_preset(&self.llm_cfg.preset, &self.llm_cfg.base_url);
+        let primary_free_local = is_free_local_preset(&self.llm_cfg.preset, &self.llm_cfg.base_url);
         let mut step: u32 = 0;
 
         loop {
+            // Pause gate: while paused, do not send the next model inference request or burn tokens.
+            if !self.run_control.wait_ready(false).await || self.cancel.is_cancelled() {
+                Self::send_release(incoming, goal_id).await;
+                update_goal_stats(goal_stats, |s| s.stopped_early = true);
+                return Ok(());
+            }
             if should_trip_budget_circuit(total_cost_usd, self.llm_cfg.max_budget_usd) {
                 let limit = self.llm_cfg.max_budget_usd.unwrap_or(0.0);
                 Self::send_release(incoming, goal_id).await;
@@ -1549,10 +1655,7 @@ impl AgentDriver {
                         tone: Tone::Warning,
                     });
                 }
-                record_goal_lesson(
-                    goal_stats,
-                    "任务触发单任务费用上限熔断，后续应减少无效步数",
-                );
+                record_goal_lesson(goal_stats, "任务触发单任务费用上限熔断，后续应减少无效步数");
                 update_goal_stats(goal_stats, |s| {
                     s.stopped_early = true;
                     s.summary = msg;
@@ -1598,7 +1701,11 @@ impl AgentDriver {
                 incoming,
                 &format!(
                     "{step_tag} {mode_label} · {}…",
-                    if use_uia { "实时画面与 UIA 感知中" } else { "获取实时屏幕流" }
+                    if use_uia {
+                        "实时画面与 UIA 感知中"
+                    } else {
+                        "获取实时屏幕流"
+                    }
                 ),
             )
             .await;
@@ -1854,17 +1961,29 @@ impl AgentDriver {
             )
             .await;
             let obs_preview = self.observer.clone();
-            let reply_with_usage = self
-                .llm_client
-                .chat_vision_streaming_with_usage(&system_prompt, &history, move |preview| {
-                    if let Some(obs) = &obs_preview {
-                        let _ = obs.send(SessionEvent::Status {
-                            text: format!("▶ {preview}"),
-                            tone: Tone::Info,
-                        });
-                    }
-                })
-                .await?;
+            let reply_with_usage = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    Self::send_release(incoming, goal_id).await;
+                    update_goal_stats(goal_stats, |s| s.stopped_early = true);
+                    return Ok(());
+                }
+                res = self
+                    .llm_client
+                    .chat_vision_streaming_with_usage(&system_prompt, &history, move |preview| {
+                        if let Some(obs) = &obs_preview {
+                            let _ = obs.send(SessionEvent::Status {
+                                text: format!("▶ {preview}"),
+                                tone: Tone::Info,
+                            });
+                        }
+                    }) => res?,
+            };
+            if !self.run_control.wait_ready(false).await || self.cancel.is_cancelled() {
+                Self::send_release(incoming, goal_id).await;
+                update_goal_stats(goal_stats, |s| s.stopped_early = true);
+                return Ok(());
+            }
             let raw_reply = reply_with_usage.text;
             if let Some(step_usage) = reply_with_usage.usage {
                 total_usage.add_assign(step_usage);
@@ -1972,7 +2091,9 @@ impl AgentDriver {
                             Err(err_msg) => {
                                 record_goal_lesson(
                                     goal_stats,
-                                    format!("UIA 控件 #{index} 定位失败，需刷新界面元素或改用视觉定位"),
+                                    format!(
+                                        "UIA 控件 #{index} 定位失败，需刷新界面元素或改用视觉定位"
+                                    ),
                                 );
                                 resolution_notes.push(format!("- {err_msg}"));
                             }
@@ -2028,19 +2149,15 @@ impl AgentDriver {
                                     }
                                     match found_opt {
                                         Some((gx, gy)) => {
-                                            let px = (gx * prepared.scale_x)
-                                                .round()
-                                                .clamp(
-                                                    0.0,
-                                                    f64::from(self.screen.width.saturating_sub(1)),
-                                                )
+                                            let px = (gx * prepared.scale_x).round().clamp(
+                                                0.0,
+                                                f64::from(self.screen.width.saturating_sub(1)),
+                                            )
                                                 as i64;
-                                            let py = (gy * prepared.scale_y)
-                                                .round()
-                                                .clamp(
-                                                    0.0,
-                                                    f64::from(self.screen.height.saturating_sub(1)),
-                                                )
+                                            let py = (gy * prepared.scale_y).round().clamp(
+                                                0.0,
+                                                f64::from(self.screen.height.saturating_sub(1)),
+                                            )
                                                 as i64;
                                             resolution_notes.push(format!(
                                                 "Grounder 定位「{target}」-> ({px}, {py})"
@@ -2056,7 +2173,9 @@ impl AgentDriver {
                                         None => {
                                             record_goal_lesson(
                                                 goal_stats,
-                                                format!("定位器未命中「{target}」，可改用像素坐标或调整控件描述"),
+                                                format!(
+                                                    "定位器未命中「{target}」，可改用像素坐标或调整控件描述"
+                                                ),
                                             );
                                             resolution_notes.push(format!(
                                                 "- 定位器未在当前截图中找到「{target}」，请改用像素坐标或调整描述重试"
@@ -2108,10 +2227,16 @@ impl AgentDriver {
                 turn.status,
                 turn.summary.as_deref().unwrap_or_default()
             );
-            let focus_ctx =
-                raw_uia_opt.as_ref().and_then(crate::llm::safety::focused_input_from_snapshot);
+            let focus_ctx = raw_uia_opt
+                .as_ref()
+                .and_then(crate::llm::safety::focused_input_from_snapshot);
             let prepared_batch = apply_command_policy_with_context(
-                raw_commands, &hint, self.screen, &self.llm_cfg, step as usize, focus_ctx.as_ref(),
+                raw_commands,
+                &hint,
+                self.screen,
+                &self.llm_cfg,
+                step as usize,
+                focus_ctx.as_ref(),
             );
 
             let mut step_notes = resolution_notes;
@@ -2153,13 +2278,21 @@ impl AgentDriver {
                 self.emit_log(msg.clone());
                 Self::send_status(incoming, &msg).await;
                 if let Some(obs) = &self.observer {
-                    let _ = obs.send(SessionEvent::Status { text: msg.clone(), tone: Tone::Warning });
+                    let _ = obs.send(SessionEvent::Status {
+                        text: msg.clone(),
+                        tone: Tone::Warning,
+                    });
                 }
-                update_goal_stats(goal_stats, |s| { s.stopped_early = true; s.summary = msg; });
+                update_goal_stats(goal_stats, |s| {
+                    s.stopped_early = true;
+                    s.summary = msg;
+                });
                 return Ok(());
             }
 
-            if let Some((title, detail)) = no_ack_tracker.consume_confirmation_if_needed(&commands, &hint) {
+            if let Some((title, detail)) =
+                no_ack_tracker.consume_confirmation_if_needed(&commands, &hint)
+            {
                 commands.insert(0, json!({
                     "type": "computer.confirm", "title": title, "detail": detail, "high_risk": false,
                 }));
@@ -2198,9 +2331,15 @@ impl AgentDriver {
                 self.emit_log(notice.to_owned());
                 Self::send_status(incoming, notice).await;
                 if let Some(obs) = &self.observer {
-                    let _ = obs.send(SessionEvent::Status { text: notice.to_owned(), tone: Tone::Warning });
+                    let _ = obs.send(SessionEvent::Status {
+                        text: notice.to_owned(),
+                        tone: Tone::Warning,
+                    });
                 }
-                update_goal_stats(goal_stats, |s| { s.stopped_early = true; s.summary = notice.to_owned(); });
+                update_goal_stats(goal_stats, |s| {
+                    s.stopped_early = true;
+                    s.summary = notice.to_owned();
+                });
                 return Ok(());
             }
 
@@ -2226,7 +2365,14 @@ impl AgentDriver {
 
             let delay_ms = self.llm_cfg.effective_step_delay_ms();
             if (max_steps == 0 || step < max_steps) && delay_ms > 0 {
-                sleep(Duration::from_millis(delay_ms)).await;
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => {
+                        Self::send_release(incoming, goal_id).await;
+                        return Ok(());
+                    }
+                    _ = sleep(Duration::from_millis(delay_ms)) => {}
+                }
             }
         }
     }
@@ -2234,10 +2380,41 @@ impl AgentDriver {
 
 enum GoalOutcome {
     Finished(Result<()>),
+    Cancelled,
     EmergencyStop,
     UserStopped,
     Preempted(String),
     ChannelClosed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SteerAction {
+    Stop,
+    Pause,
+    Resume,
+    NewGoal(String),
+    Steer(String),
+}
+
+/// Classify a user steering message (trimmed, case-insensitive for English keywords).
+fn classify_steer_text(text: &str) -> SteerAction {
+    let trimmed = text.trim();
+    let lower = trimmed.to_lowercase();
+    match lower.as_str() {
+        "stop" | "停" | "停止" | "取消" | "/stop" => SteerAction::Stop,
+        "pause" | "/pause" | "暂停" | "先暂停" | "先停一下" => SteerAction::Pause,
+        "resume" | "/resume" | "继续" | "恢复" | "接着干" => SteerAction::Resume,
+        _ => {
+            if let Some(fresh) = trimmed
+                .strip_prefix("/new ")
+                .or_else(|| trimmed.strip_prefix("新任务 "))
+            {
+                SteerAction::NewGoal(fresh.trim().to_owned())
+            } else {
+                SteerAction::Steer(trimmed.to_owned())
+            }
+        }
+    }
 }
 
 async fn pump_outgoing(
@@ -2308,16 +2485,20 @@ fn parse_session_context_update(text: &str) -> Option<String> {
 async fn wait_for_command_results(
     ack_rx: &mut mpsc::UnboundedReceiver<Value>,
     expected_ids: &[String],
+    cancel: &CancellationToken,
 ) -> Result<HashMap<String, bool>> {
     ensure!(!expected_ids.is_empty(), "No expected command IDs");
     let mut outcomes = HashMap::with_capacity(expected_ids.len());
     let deadline = tokio::time::Instant::now() + COMMAND_ACK_TIMEOUT;
 
     while outcomes.len() < expected_ids.len() {
-        let event = tokio::time::timeout_at(deadline, ack_rx.recv())
-            .await
-            .context("Timed out waiting for command execution results")?
-            .context("Session closed while waiting for command results")?;
+        let event = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(anyhow!("Cancelled while waiting for command execution results")),
+            res = tokio::time::timeout_at(deadline, ack_rx.recv()) => res
+                .context("Timed out waiting for command execution results")?
+                .context("Session closed while waiting for command results")?,
+        };
         if let Some(results) = event["results"].as_array() {
             for item in results {
                 if let Some(id) = item["command_id"].as_str()
@@ -2384,9 +2565,7 @@ pub(crate) fn apply_command_policy_with_context(
                     preview_counter += 1;
                     let tag_step = (step_index.saturating_sub(1)) * 10 + preview_counter;
                     if screen.ink {
-                        batch
-                            .commands
-                            .extend(build_dry_run_preview(&cmd, tag_step));
+                        batch.commands.extend(build_dry_run_preview(&cmd, tag_step));
                     }
                     batch.notes.push(format!(
                         "Dry-run previewed acting command without executing: {kind}"
@@ -2418,7 +2597,9 @@ pub(crate) fn apply_command_policy_with_context(
                     && let Some((title, detail)) =
                         crate::llm::safety::enter_send_confirmation(&cmd, fctx)
                 {
-                    batch.notes.push(format!("Input-box Enter send requires confirmation: {title}"));
+                    batch.notes.push(format!(
+                        "Input-box Enter send requires confirmation: {title}"
+                    ));
                     batch.commands.push(json!({
                         "type": "computer.confirm", "title": title, "detail": detail, "high_risk": false,
                     }));
@@ -2570,20 +2751,35 @@ fn action_signature(cmd: &Value) -> Option<String> {
             let x = cmd["x"].as_i64().unwrap_or_default() / 8;
             let y = cmd["y"].as_i64().unwrap_or_default() / 8;
             let dir = cmd["direction"].as_str().unwrap_or("");
-            let amt = cmd["amount"].as_i64().or_else(|| cmd["delta"].as_i64()).unwrap_or(0);
+            let amt = cmd["amount"]
+                .as_i64()
+                .or_else(|| cmd["delta"].as_i64())
+                .unwrap_or(0);
             Some(format!("scroll:{x},{y}:{dir}:{amt}"))
         }
         "computer.open" => {
-            let t = ["target", "path", "url", "name"].iter()
-                .find_map(|k| cmd[k].as_str()).unwrap_or("").trim().to_ascii_lowercase();
+            let t = ["target", "path", "url", "name"]
+                .iter()
+                .find_map(|k| cmd[k].as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
             Some(format!("open:{t}"))
         }
         "computer.hotkey" => {
-            let keys: Vec<&str> = cmd["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let keys: Vec<&str> = cmd["keys"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
             Some(format!("hotkey:{}", keys.join("+").to_ascii_lowercase()))
         }
         "computer.press" => {
-            let k = cmd["key"].as_str().or_else(|| cmd["character"].as_str()).unwrap_or("");
+            let k = cmd["key"]
+                .as_str()
+                .or_else(|| cmd["character"].as_str())
+                .unwrap_or("");
             Some(format!("press:{}", k.to_ascii_lowercase()))
         }
         "computer.text" => {
@@ -2597,9 +2793,11 @@ fn action_signature(cmd: &Value) -> Option<String> {
 
 impl ActionLoopGuard {
     fn check_plan(&mut self, commands: &[Value]) -> Option<String> {
-        let launches: Vec<String> = commands.iter()
+        let launches: Vec<String> = commands
+            .iter()
             .filter(|c| c["type"].as_str() == Some("computer.open"))
-            .filter_map(action_signature).collect();
+            .filter_map(action_signature)
+            .collect();
         if launches.len() == 1 && self.last_launch.as_deref() == Some(launches[0].as_str()) {
             self.launch_streak += 1;
         } else if launches.len() == 1 {
@@ -2610,11 +2808,21 @@ impl ActionLoopGuard {
             self.last_launch = None;
         }
         if self.launch_streak >= MAX_REPEAT_LAUNCH_STREAK {
-            return Some(format!("▲ 已拦截重复操作 · 连续 {} 次相同操作", self.launch_streak));
+            return Some(format!(
+                "▲ 已拦截重复操作 · 连续 {} 次相同操作",
+                self.launch_streak
+            ));
         }
-        let sigs: Vec<String> = commands.iter()
-            .filter(|c| is_acting_command(c)).filter_map(action_signature).collect();
-        let batch_sig = if sigs.is_empty() { None } else { Some(sigs.join("|")) };
+        let sigs: Vec<String> = commands
+            .iter()
+            .filter(|c| is_acting_command(c))
+            .filter_map(action_signature)
+            .collect();
+        let batch_sig = if sigs.is_empty() {
+            None
+        } else {
+            Some(sigs.join("|"))
+        };
         if batch_sig.is_some() && batch_sig == self.last_signature {
             self.repeat_streak += 1;
         } else {
@@ -2622,7 +2830,10 @@ impl ActionLoopGuard {
             self.last_signature = batch_sig;
         }
         if self.repeat_streak >= MAX_REPEAT_ACTION_STREAK {
-            return Some(format!("▲ 已拦截重复操作 · 连续 {} 次相同操作", self.repeat_streak));
+            return Some(format!(
+                "▲ 已拦截重复操作 · 连续 {} 次相同操作",
+                self.repeat_streak
+            ));
         }
         None
     }
@@ -2647,10 +2858,26 @@ struct NoAckTracker {
 fn is_send_class_command(cmd: &Value, hint: &str) -> bool {
     match cmd["type"].as_str().unwrap_or_default() {
         "computer.press" => {
-            matches!(cmd["key"].as_str().or_else(|| cmd["character"].as_str()).unwrap_or("").trim().to_ascii_lowercase().as_str(), "enter" | "return")
+            matches!(
+                cmd["key"]
+                    .as_str()
+                    .or_else(|| cmd["character"].as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "enter" | "return"
+            )
         }
-        "computer.text" => cmd["text"].as_str().is_some_and(|t| t.contains('\n') || t.contains('\r')),
-        "computer.hotkey" => cmd["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|k| matches!(k.trim().to_ascii_lowercase().as_str(), "enter" | "return")),
+        "computer.text" => cmd["text"]
+            .as_str()
+            .is_some_and(|t| t.contains('\n') || t.contains('\r')),
+        "computer.hotkey" => cmd["keys"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|k| matches!(k.trim().to_ascii_lowercase().as_str(), "enter" | "return")),
         "computer.click" => {
             let h = hint.to_ascii_lowercase();
             h.contains("发送") || h.contains("send")
@@ -2664,14 +2891,19 @@ impl NoAckTracker {
         self.may_have_sent = true;
     }
 
-    fn consume_confirmation_if_needed(&mut self, commands: &[Value], hint: &str) -> Option<(String, String)> {
+    fn consume_confirmation_if_needed(
+        &mut self,
+        commands: &[Value],
+        hint: &str,
+    ) -> Option<(String, String)> {
         if !self.may_have_sent || !commands.iter().any(|c| is_send_class_command(c, hint)) {
             return None;
         }
         self.may_have_sent = false;
         Some((
             "发送保护：上次发送未收到回执".to_owned(),
-            "上一轮指令执行超时未收到回执（可能已发送）。为避免重复发送，请确认是否再次发送。".to_owned(),
+            "上一轮指令执行超时未收到回执（可能已发送）。为避免重复发送，请确认是否再次发送。"
+                .to_owned(),
         ))
     }
 }
@@ -2681,8 +2913,7 @@ fn should_trip_stale_circuit(stale_acting_streak: u32) -> bool {
 }
 
 fn should_trip_budget_circuit(total_cost_usd: f64, max_budget_usd: Option<f64>) -> bool {
-    max_budget_usd
-        .is_some_and(|limit| limit.is_finite() && limit > 0.0 && total_cost_usd >= limit)
+    max_budget_usd.is_some_and(|limit| limit.is_finite() && limit > 0.0 && total_cost_usd >= limit)
 }
 
 fn format_usage_summary(usage: LlmUsage, cost_usd: f64) -> String {
@@ -2729,20 +2960,101 @@ fn trim_history(history: &mut Vec<LlmMessage>, max_messages: usize) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn classify_steer_text_matches_pause_resume_stop_and_new_goal() {
+        for word in [
+            "pause",
+            "/pause",
+            "暂停",
+            "先暂停",
+            "先停一下",
+            "  PAUSE  ",
+            " /Pause ",
+        ] {
+            assert_eq!(
+                classify_steer_text(word),
+                SteerAction::Pause,
+                "word: {word}"
+            );
+        }
+        for word in [
+            "resume",
+            "/resume",
+            "继续",
+            "恢复",
+            "接着干",
+            " RESUME ",
+            "/Resume",
+        ] {
+            assert_eq!(
+                classify_steer_text(word),
+                SteerAction::Resume,
+                "word: {word}"
+            );
+        }
+        for word in ["stop", "/stop", "停", "停止", "取消", " STOP ", "/STOP"] {
+            assert_eq!(classify_steer_text(word), SteerAction::Stop, "word: {word}");
+        }
+        assert_eq!(
+            classify_steer_text("  /new  打开浏览器  "),
+            SteerAction::NewGoal("打开浏览器".to_owned())
+        );
+        assert_eq!(
+            classify_steer_text("新任务 整理桌面"),
+            SteerAction::NewGoal("整理桌面".to_owned())
+        );
+        assert_eq!(
+            classify_steer_text("  点击左边按钮  "),
+            SteerAction::Steer("点击左边按钮".to_owned())
+        );
+        // Non-exact substrings must remain ordinary steering text, not commands.
+        assert_eq!(
+            classify_steer_text("继续往下滚动"),
+            SteerAction::Steer("继续往下滚动".to_owned())
+        );
+        assert_eq!(
+            classify_steer_text("不要暂停"),
+            SteerAction::Steer("不要暂停".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_command_results_aborts_on_cancel_immediately() {
+        let cancel = CancellationToken::new();
+        let (_keep_tx, mut rx) = mpsc::unbounded_channel::<Value>();
+        cancel.cancel();
+        let ids = vec!["cmd1".to_owned()];
+        let result = tokio::time::timeout(
+            Duration::from_millis(200),
+            wait_for_command_results(&mut rx, &ids, &cancel),
+        )
+        .await
+        .expect("cancelled wait must not block for 90s");
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn no_ack_send_requires_reconfirm_next_send_but_not_plain_click() {
         let mut t = NoAckTracker::default();
         assert!(t.consume_confirmation_if_needed(&[], "发送").is_none());
         t.record_missing_ack();
         // Plain click is not a send-class command: must not trigger, and keeps protection armed.
         let plain_click = vec![serde_json::json!({"type":"computer.click","x":10,"y":10})];
-        assert!(t.consume_confirmation_if_needed(&plain_click, "点击左侧菜单").is_none());
+        assert!(
+            t.consume_confirmation_if_needed(&plain_click, "点击左侧菜单")
+                .is_none()
+        );
         assert!(t.may_have_sent);
         // Next send-class click requires re-confirmation once.
         let send_click = vec![serde_json::json!({"type":"computer.click","x":500,"y":700})];
-        let c = t.consume_confirmation_if_needed(&send_click, "点击发送按钮").expect("send after no-ack must confirm");
+        let c = t
+            .consume_confirmation_if_needed(&send_click, "点击发送按钮")
+            .expect("send after no-ack must confirm");
         assert!(c.0.contains("未收到回执"));
         assert!(!t.may_have_sent);
-        assert!(t.consume_confirmation_if_needed(&send_click, "点击发送按钮").is_none());
+        assert!(
+            t.consume_confirmation_if_needed(&send_click, "点击发送按钮")
+                .is_none()
+        );
         // Enter key also counts as send-class.
         t.record_missing_ack();
         let enter = vec![serde_json::json!({"type":"computer.press","key":"enter"})];
@@ -2757,7 +3069,9 @@ mod tests {
             assert!(g.check_plan(&click).is_none(), "must not trip at {i}");
         }
         let jittered = vec![serde_json::json!({"type":"computer.click","x":102,"y":102})];
-        let msg = g.check_plan(&jittered).expect("6th identical click must trip");
+        let msg = g
+            .check_plan(&jittered)
+            .expect("6th identical click must trip");
         assert!(msg.contains("已拦截重复操作"), "got: {msg}");
         let other = vec![serde_json::json!({"type":"computer.click","x":400,"y":400})];
         assert!(g.check_plan(&other).is_none());
@@ -2771,14 +3085,20 @@ mod tests {
         for _ in 0..(MAX_REPEAT_LAUNCH_STREAK - 1) {
             assert!(g.check_plan(&open).is_none());
         }
-        assert!(g.check_plan(&open).is_some(), "repeated launch of same app must trip");
+        assert!(
+            g.check_plan(&open).is_some(),
+            "repeated launch of same app must trip"
+        );
         let mut g2 = ActionLoopGuard::default();
         assert!(!g2.record_outcome(true, true));
         assert!(!g2.record_outcome(true, true));
         assert!(g2.record_outcome(true, true));
         let mut g3 = ActionLoopGuard::default();
         assert!(!g3.record_outcome(true, true));
-        assert!(!g3.record_outcome(true, false), "success resets refused streak");
+        assert!(
+            !g3.record_outcome(true, false),
+            "success resets refused streak"
+        );
         assert!(!g3.record_outcome(true, true));
     }
 
@@ -2789,15 +3109,41 @@ mod tests {
             agent_mode: AgentMode::Drive,
             ..Default::default()
         };
-        let screen = Screen { width: 1920, height: 1080, ink: true };
-        let chat = FocusedInputContext { control_type: "Edit".into(), name: "聊天".into(), process_name: "chat.exe".into(), multiline: false };
-        let doc = FocusedInputContext { control_type: "Edit".into(), name: "文档".into(), process_name: "notepad.exe".into(), multiline: true };
+        let screen = Screen {
+            width: 1920,
+            height: 1080,
+            ink: true,
+        };
+        let chat = FocusedInputContext {
+            control_type: "Edit".into(),
+            name: "聊天".into(),
+            process_name: "chat.exe".into(),
+            multiline: false,
+        };
+        let doc = FocusedInputContext {
+            control_type: "Edit".into(),
+            name: "文档".into(),
+            process_name: "notepad.exe".into(),
+            multiline: true,
+        };
         let cmds = vec![serde_json::json!({"type":"computer.press","key":"enter"})];
-        let b1 = apply_command_policy_with_context(cmds.clone(), "继续", screen, &cfg, 1, Some(&chat));
-        let confirm = b1.commands.iter().find(|c| c["type"] == "computer.confirm").expect("chat enter must confirm");
-        assert_eq!(confirm["high_risk"], serde_json::Value::Bool(false), "Enter confirm must use amber normal level");
+        let b1 =
+            apply_command_policy_with_context(cmds.clone(), "继续", screen, &cfg, 1, Some(&chat));
+        let confirm = b1
+            .commands
+            .iter()
+            .find(|c| c["type"] == "computer.confirm")
+            .expect("chat enter must confirm");
+        assert_eq!(
+            confirm["high_risk"],
+            serde_json::Value::Bool(false),
+            "Enter confirm must use amber normal level"
+        );
         let b2 = apply_command_policy_with_context(cmds, "换行", screen, &cfg, 1, Some(&doc));
-        assert!(!b2.commands.iter().any(|c| c["type"] == "computer.confirm"), "multiline enter must not confirm");
+        assert!(
+            !b2.commands.iter().any(|c| c["type"] == "computer.confirm"),
+            "multiline enter must not confirm"
+        );
     }
 
     use super::*;
@@ -2939,12 +3285,12 @@ mod tests {
     #[test]
     fn clamp_sensitive_rects_handles_negative_overflow_and_inverted_bounds() {
         let raw = vec![
-            (-40, -10, 120, 80),     // 部分超出左上边界 -> clamp 到 (0, 0, 120, 80)
-            (1000, 600, 1500, 900),  // 部分超出右下边界 -> clamp 到 (1000, 600, 1280, 720)
-            (-100, -50, -10, -5),    // 完全在屏幕外（负值）-> 丢弃
-            (300, 300, 300, 400),    // 零宽 -> 丢弃
-            (400, 400, 350, 450),    // 倒置 -> 丢弃
-            (1300, 100, 1400, 200),  // 完全在右侧屏幕外 -> 丢弃
+            (-40, -10, 120, 80),    // 部分超出左上边界 -> clamp 到 (0, 0, 120, 80)
+            (1000, 600, 1500, 900), // 部分超出右下边界 -> clamp 到 (1000, 600, 1280, 720)
+            (-100, -50, -10, -5),   // 完全在屏幕外（负值）-> 丢弃
+            (300, 300, 300, 400),   // 零宽 -> 丢弃
+            (400, 400, 350, 450),   // 倒置 -> 丢弃
+            (1300, 100, 1400, 200), // 完全在右侧屏幕外 -> 丢弃
         ];
         let clamped = clamp_sensitive_rects(&raw, 1280, 720);
         assert_eq!(clamped, vec![(0, 0, 120, 80), (1000, 600, 1280, 720)]);
@@ -3359,7 +3705,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grounder_receives_clean_jpeg_without_grid_when_coordinate_grid_enabled() -> Result<()> {
+    async fn grounder_receives_clean_jpeg_without_grid_when_coordinate_grid_enabled() -> Result<()>
+    {
         use axum::{Router, extract::State, routing::post};
         use clap::Parser;
 
@@ -3457,7 +3804,10 @@ mod tests {
 
         let rec = images.lock().await;
         let planner_img = rec.planner_b64.as_deref().expect("planner received image");
-        let grounder_img = rec.grounder_b64.as_deref().expect("grounder received image");
+        let grounder_img = rec
+            .grounder_b64
+            .as_deref()
+            .expect("grounder received image");
         assert_ne!(
             planner_img, grounder_img,
             "grounder must receive a clean JPEG without the coordinate grid drawn for planner"
@@ -3523,7 +3873,15 @@ mod tests {
         let cancel_handle = cancel.clone();
 
         let session_task = tokio::spawn(async move {
-            run_controlled(&opts, backend, Trace::default(), ctrl_rx, obs_tx, cancel_handle).await
+            run_controlled(
+                &opts,
+                backend,
+                Trace::default(),
+                ctrl_rx,
+                obs_tx,
+                cancel_handle,
+            )
+            .await
         });
 
         let mut saw_reply = None;
