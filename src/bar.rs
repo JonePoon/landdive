@@ -15755,6 +15755,83 @@ mod tests {
     }
 
     #[test]
+    fn full_settings_wrapper_renders_visible_rail_and_crew_panel() -> Result<()> {
+        let ctx = egui::Context::default();
+        let opts = Options::parse_from(["landdive", "--bar", "--mode", "windows", "--provider", "qwen"]);
+        let (mut app, _rx) = test_bar_app(&ctx, opts);
+        configure_visuals(&ctx, &app.palette);
+        app.state.expanded = true;
+        app.open_full_settings(&ctx);
+
+        let ctx2 = ctx.clone();
+        let render_frame = |app: &mut BarApp| -> Vec<(String, f32)> {
+            let p = app.palette;
+            let panel_frame = Frame::new()
+                .fill(p.panel)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(PANEL_RADIUS))
+                .inner_margin(Margin::symmetric(14, 10));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(
+                            settings::FULL_SETTINGS_WIDTH,
+                            settings::FULL_SETTINGS_HEIGHT,
+                        ),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().frame(panel_frame).show(ui, |ui| {
+                        ui.scope(|ui| {
+                            app.full_settings_ui(ui, &ctx2, Instant::now());
+                        });
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t)
+                        if cs.clip_rect.height() > 5.0
+                            && t.pos.y >= 0.0
+                            && t.pos.y < settings::FULL_SETTINGS_HEIGHT =>
+                    {
+                        Some((t.galley.text().to_owned(), t.pos.y))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let mut general_texts = Vec::new();
+        for _ in 0..3 {
+            general_texts = render_frame(&mut app);
+        }
+        assert!(
+            general_texts.iter().any(|(s, y)| s.contains("Landdive 完整设置") && *y < 40.0),
+            "title bar must be painted at top inside viewport: {general_texts:?}"
+        );
+        assert!(
+            general_texts.iter().any(|(s, y)| s.contains("工程团队") && *y > 40.0 && *y < 480.0),
+            "left rail Crew tab must be visible in real CentralPanel wrapper: {general_texts:?}"
+        );
+
+        app.state.settings.tab = SettingsTab::Crew;
+        let mut crew_texts = Vec::new();
+        for _ in 0..3 {
+            crew_texts = render_frame(&mut app);
+        }
+        assert!(
+            crew_texts.iter().any(|(s, _)| s.contains("动作速度")) && crew_texts.iter().any(|(s, _)| s.contains("多机器人工程团队")),
+            "Crew panel labels must render visibly inside full settings wrapper, got: {crew_texts:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn ios_bar_views_persist_settings_and_gate_overlay_controls() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut opts = Options::parse_from(["landdive", "--bar", "--mode", "ios", "--no-mic"]);

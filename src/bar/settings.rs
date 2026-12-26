@@ -215,7 +215,10 @@ impl BarApp {
 
         // Self-drawn draggable title bar (window is borderless). Left rail and
         // right buttons are excluded from the drag rect so buttons never drag.
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), TITLE_BAR_HEIGHT),
+            Layout::left_to_right(Align::Center),
+            |ui| {
             let row_w = ui.available_width();
             let drag_w = (row_w - 156.0).max(140.0);
             let (drag_rect, _) =

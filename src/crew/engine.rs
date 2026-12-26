@@ -184,6 +184,9 @@ pub fn build_bot_llm_config(ctx: &BotRunContext) -> Result<LlmConfig> {
         cfg.api_key = val;
     }
     apply_policy_to_llm_config(&mut cfg);
+    // Engineering bots write full source files and structured verdicts, not real-time game moves;
+    // game mode caps max_tokens at 1024 and truncates write_file payloads and JSON verdicts.
+    cfg.realtime_game_mode = false;
     check_endpoint_allowed(&cfg.base_url)?;
 
     if matches!(
@@ -349,7 +352,7 @@ impl BotRunner for NativeBotRunner {
                     }
                     extra_steers.extend(handle.drain_steering(&ctx.bot.id));
                     if action.tool == "finish" {
-                        let summary = action
+                        let raw_summary = action
                             .args
                             .get("summary")
                             .and_then(Value::as_str)
@@ -366,9 +369,10 @@ impl BotRunner for NativeBotRunner {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let open_issues = action
+                        let open_issues: Vec<String> = action
                             .args
                             .get("open_issues")
+                            .or_else(|| action.args.get("issues"))
                             .and_then(Value::as_array)
                             .map(|a| {
                                 a.iter()
@@ -377,6 +381,26 @@ impl BotRunner for NativeBotRunner {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        let summary = if let Some(approve) =
+                            action.args.get("approve").and_then(Value::as_bool)
+                        {
+                            let has_nested_approve = extract_first_balanced_json(&raw_summary)
+                                .ok()
+                                .and_then(|v| v.get("approve").and_then(Value::as_bool))
+                                .is_some();
+                            if has_nested_approve {
+                                raw_summary
+                            } else {
+                                json!({
+                                    "approve": approve,
+                                    "issues": open_issues,
+                                    "summary": raw_summary,
+                                })
+                                .to_string()
+                            }
+                        } else {
+                            raw_summary
+                        };
                         return Ok(BotRunReport {
                             summary,
                             restatement,
@@ -428,7 +452,7 @@ fn build_native_system_prompt(ctx: &BotRunContext) -> String {
         - write_file: {{\"path\": \"相对路径\", \"content\": \"完整文件内容\"}}（仅限写权限且在 write_scope 内）\n\
         - run_command: {{\"command\": \"命令\", \"timeout_secs\"?: 60}}\n\
         - read_skill: {{\"skill_id\": \"技能id\", \"rel_path\"?: \"子文件路径\"}}\n\
-        - finish: {{\"summary\": \"总结\", \"files_changed\"?: [\"...\"], \"open_issues\"?: [\"...\"]}}",
+        - finish: {{\"summary\": \"总结\", \"files_changed\"?: [\"...\"], \"open_issues\"?: [\"...\"]}}（reviewer 审查结束时直接在参数顶层附带 \"approve\": true/false 与 \"issues\": [\"...\"]）",
         ctx.bot.system_prompt, ctx.skill_bundle
     )
 }
@@ -888,5 +912,34 @@ mod tool_tests {
         let out = execute_tool_action(&ctx, &handle, &action).await;
         assert!(out.contains("只读机器人"), "unexpected output: {out}");
         assert!(!tmp.path().join("hacked.txt").exists());
+    }
+}
+
+#[cfg(test)]
+mod game_mode_budget_tests {
+    use super::*;
+
+    #[test]
+    fn bot_llm_config_disables_realtime_game_token_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = LlmConfig {
+            realtime_game_mode: true,
+            ..LlmConfig::default()
+        };
+        let ctx = BotRunContext {
+            bot: crate::crew::bot::default_bot_roster().into_iter().find(|b| b.id == "builder").unwrap(),
+            task: crate::crew::types::CrewTask::from_goal("t"),
+            workspace: tmp.path().to_path_buf(),
+            mode: crate::llm::AgentMode::Drive,
+            base_llm: base,
+            skill_bundle: String::new(),
+            initial_prompt: String::new(),
+            max_turns: 4,
+            command_timeout_secs: 30,
+            skill_library: std::sync::Arc::new(crate::crew::skills_md::SkillLibrary::discover(tmp.path(), &[], false)),
+            locks: std::sync::Arc::new(crate::crew::locks::FileLockTable::default()),
+        };
+        let cfg = build_bot_llm_config(&ctx).unwrap();
+        assert!(!cfg.realtime_game_mode, "crew bot must not cap tokens with game mode");
     }
 }

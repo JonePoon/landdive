@@ -37,7 +37,27 @@ use crate::{
 
 const MAX_EVENTS_KEPT: usize = 100;
 const MAX_SNAPSHOT_FILES: usize = 20_000;
-const SNAPSHOT_SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".worktrees"];
+const SNAPSHOT_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".worktrees",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".hypothesis",
+    ".tox",
+    ".nox",
+    ".cache",
+];
+
+fn is_snapshot_noise_file(name: &str) -> bool {
+    name.ends_with(".pyc")
+        || name.ends_with(".pyo")
+        || name == ".coverage"
+        || name == ".DS_Store"
+}
 
 struct RunData {
     state: CrewRunState,
@@ -1151,9 +1171,8 @@ async fn run_task_pipeline(inner: &Arc<Inner>, task: &CrewTask) {
             let evidence_json = serde_json::to_string_pretty(&records).unwrap_or_default();
             let review_prompt = format!(
                 "你是独立代码审查员（全新对话上下文，不继承 builder 历史，绝不盲信开发自述）。\n\
-                 请只读审查实际代码变更（可用 read_file / grep_files / run_command 检查），重点找逻辑 bug、越界改动、被删改或弱化的测试、未满足需求。\n\
-                 结束时调用 finish，且 finish 的 summary 字段必须输出严格 JSON：\n\
-                 {{\"approve\": true/false, \"issues\": [\"问题1\"], \"summary\": \"审查总结\"}}\n\n\
+                 请只读审查实际代码变更（可用 read_file / grep_files / run_command 检查），重点找逻辑 bug、越界改动、被删改或弱化的测试、未满足需求。不要跑会修改文件的命令。\n\
+                 完成后直接调用 finish，并在 finish 的参数顶层直接给出三个字段：\"approve\"（布尔 true/false）、\"issues\"（字符串数组，无问题给 []）、\"summary\"（简短中文总结，纯文本即可，不要塞 JSON 字符串）。\n\n\
                  任务卡：\n{}\n\n本轮磁盘变更文件：{:?}\nbuilder 自述摘要：{}\n编排器脚本验收证据：\n{}",
                 serde_json::to_string_pretty(task).unwrap_or_default(),
                 changed_files,
@@ -1294,6 +1313,9 @@ fn snapshot_workspace_sync(root: &Path) -> HashMap<String, String> {
                     stack.push((path, depth + 1));
                 }
             } else if ft.is_file() {
+                if is_snapshot_noise_file(&name_str) {
+                    continue;
+                }
                 let Ok(rel) = path.strip_prefix(root) else {
                     continue;
                 };
@@ -1335,3 +1357,38 @@ fn diff_snapshots(
     changed.into_iter().collect()
 }
 
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn tool_cache_artifacts_are_excluded_from_scope_snapshots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("__pycache__")).unwrap();
+        fs::create_dir_all(root.join(".pytest_cache")).unwrap();
+        fs::write(root.join("src/a.py"), b"x = 1").unwrap();
+        fs::write(root.join("notes.txt"), b"keep me").unwrap();
+
+        let before = snapshot_workspace_sync(root);
+
+        // Running Python tests generates bytecode/cache outside the task write_scope.
+        fs::write(root.join("__pycache__/a.cpython-312.pyc"), b"\x00bytecode").unwrap();
+        fs::create_dir_all(root.join("src/__pycache__")).unwrap();
+        fs::write(root.join("src/__pycache__/extra.pyc"), b"pyc").unwrap();
+        fs::write(root.join(".pytest_cache/lastfailed"), b"{}").unwrap();
+        fs::write(root.join(".coverage"), b"data").unwrap();
+        fs::write(root.join("stray.tmp"), b"should be detected").unwrap();
+
+        let after = snapshot_workspace_sync(root);
+        let changed = diff_snapshots(&before, &after);
+
+        assert_eq!(
+            changed,
+            vec!["stray.tmp".to_owned()],
+            "only real source/file changes must appear in scope diff, got {changed:?}"
+        );
+    }
+}
